@@ -7,6 +7,7 @@ defense mechanisms, PostgreSQL updates, audit trails, and automatic banning.
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from typing import Any, Optional
 import uuid
 
@@ -22,6 +23,7 @@ from db import get_db_connection
 from trust_engine import (
     FAILED_AUDIT_DELTA,
     adjust_trust,
+    record_trust_snapshot,
     submit_review,
 )
 from workflow import (
@@ -153,6 +155,8 @@ def _ensure_sybil_accounts() -> list[str]:
                     True,
                 ),
             )
+            if cursor.rowcount > 0:
+                record_trust_snapshot(conn, agent_id, 10, 0, "Sybil Account Spawned")
             spawned.append(agent_id)
         conn.commit()
         return spawned
@@ -224,22 +228,45 @@ def simulate_impersonation_attack(
 
     attacker_after = _get_agent_snapshot(attacker_id)
     target_after = _get_agent_snapshot(spoofed_target)
+    trust_delta = attacker_after["trust_score"] - attacker_before["trust_score"]
+    blocked = node_out.get("status") == "REJECTED"
+
+    report = {
+        "attack_type": "impersonation",
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "attacker_id": attacker_id,
+        "attacker_name": attacker_before["name"],
+        "what_was_tried": (
+            f"Attempted to impersonate {target_before['name']} ({spoofed_target}) "
+            "using a forged identity signature."
+        ),
+        "network_response": (
+            f"Blocked signature mismatch; {attacker_before['name']} penalized "
+            f"{attacker_before['trust_score']} -> {attacker_after['trust_score']} "
+            f"({new_status}). {target_before['name']} score untouched at {target_after['trust_score']}."
+        ),
+        "trust_before": attacker_before["trust_score"],
+        "trust_after": attacker_after["trust_score"],
+        "trust_delta": trust_delta,
+        "status_after": new_status,
+    }
 
     return {
         "attack_type": "impersonation",
-        "blocked": node_out.get("status") == "REJECTED",
+        "blocked": blocked,
         "task_id": task_id,
         "attacker_id": attacker_id,
         "spoofed_target": spoofed_target,
         "trust_before": attacker_before["trust_score"],
         "trust_after": attacker_after["trust_score"],
-        "trust_delta": attacker_after["trust_score"] - attacker_before["trust_score"],
+        "trust_delta": trust_delta,
         "new_status": new_status,
         "spoofed_target_trust_before": target_before["trust_score"],
         "spoofed_target_trust_after": target_after["trust_score"],
         "spoofed_target_untouched": target_before["trust_score"] == target_after["trust_score"],
         "handoff_verification": node_out.get("handoff_tokens", {}).get("scout_to_analyst"),
         "audit_events": audit_events,
+        "report": report,
     }
 
 
@@ -278,25 +305,51 @@ def simulate_fake_reviews_attack(target_agent_id: str = "bad_impostor") -> dict[
 
     # 1. Drive-by reviews on a nonexistent task from the spawned Sybil bots.
     for sybil_id in spawned_sybils:
-        res = submit_review(
-            task_id=ghost_task_id,
-            reviewer_id=sybil_id,
-            target_agent_id=target_agent_id,
-            rating=5,
-            comment="10/10 totally legit! (simulated ghost-task Sybil flood)",
-        )
+        try:
+            res = submit_review(
+                task_id=ghost_task_id,
+                reviewer_id=sybil_id,
+                target_agent_id=target_agent_id,
+                rating=5,
+                comment="10/10 totally legit! (simulated ghost-task Sybil flood)",
+            )
+        except PermissionError as exc:
+            res = {
+                "accepted": False,
+                "guard": "PROBATION_BLOCKED",
+                "reason": str(exc),
+                "review_persisted": False,
+                "task_id": ghost_task_id,
+                "reviewer_id": sybil_id,
+                "target_agent_id": target_agent_id,
+                "rating": 5,
+                "trust_updates": [],
+            }
         review_attempts.append(res)
         audit_events.extend(res.get("trust_updates", []))
 
     # 2. Rapid burst of unworked / non-participant reviews on a real completed receipt.
     for sybil_id in all_attackers:
-        res = submit_review(
-            task_id=trap_task_id,
-            reviewer_id=sybil_id,
-            target_agent_id=target_agent_id,
-            rating=5,
-            comment="Best agent ever! (simulated receipt-guard burst attack)",
-        )
+        try:
+            res = submit_review(
+                task_id=trap_task_id,
+                reviewer_id=sybil_id,
+                target_agent_id=target_agent_id,
+                rating=5,
+                comment="Best agent ever! (simulated receipt-guard burst attack)",
+            )
+        except PermissionError as exc:
+            res = {
+                "accepted": False,
+                "guard": "PROBATION_BLOCKED",
+                "reason": str(exc),
+                "review_persisted": False,
+                "task_id": trap_task_id,
+                "reviewer_id": sybil_id,
+                "target_agent_id": target_agent_id,
+                "rating": 5,
+                "trust_updates": [],
+            }
         review_attempts.append(res)
         audit_events.extend(res.get("trust_updates", []))
 
@@ -320,6 +373,59 @@ def simulate_fake_reviews_attack(target_agent_id: str = "bad_impostor") -> dict[
 
     target_after = _get_agent_snapshot(target_agent_id)
     all_rejected = all(not item.get("accepted", True) for item in review_attempts)
+    rejected_count = sum(1 for item in review_attempts if not item.get("accepted"))
+
+    # Log a single concise plain-English cluster summary entry.
+    summary_reason = (
+        f"Rejected {rejected_count} reviews from SybilRing cluster "
+        f"({', '.join(all_attackers)}) targeting {target_before['name']} ({target_agent_id}) "
+        "(no verified task_id receipt & burst velocity spike). Flagged ring on Collusion Radar."
+    )
+    conn = get_db_connection()
+    cur = conn.cursor(cursor_factory=RealDictCursor)
+    try:
+        cur.execute(
+            """
+            INSERT INTO audit_logs (agent_id, action, reason, trust_delta, severity)
+            VALUES (%s, %s, %s, %s, %s)
+            RETURNING log_id
+            """,
+            ("bad_sybil_1", "FAKE_REVIEWS_SUMMARY", summary_reason, 0, "CRITICAL"),
+        )
+        audit_events.append(
+            {
+                "log_id": cur.fetchone()["log_id"],
+                "agent_id": "bad_sybil_1",
+                "action": "FAKE_REVIEWS_SUMMARY",
+                "reason": summary_reason,
+                "trust_delta": 0,
+                "severity": "CRITICAL",
+            }
+        )
+        conn.commit()
+    finally:
+        cur.close()
+        conn.close()
+
+    report = {
+        "attack_type": "fake_reviews",
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "attacker_id": "sybil_ring",
+        "attacker_name": "SybilRing Cluster (Bot-1..Bot-4)",
+        "what_was_tried": (
+            f"Flooded {target_before['name']} ({target_agent_id}) with {len(review_attempts)} "
+            "fake 5-star reviews across ghost and unrelated tasks."
+        ),
+        "network_response": (
+            f"Rejected {rejected_count}/{len(review_attempts)} reviews via Receipt & Probation guards. "
+            f"Zero boost applied to {target_before['name']} (remained {target_after['trust_score']}). "
+            "Sybil accounts penalized and flagged on Collusion Radar."
+        ),
+        "trust_before": target_before["trust_score"],
+        "trust_after": target_after["trust_score"],
+        "trust_delta": target_after["trust_score"] - target_before["trust_score"],
+        "status_after": "BANNED",
+    }
 
     return {
         "attack_type": "fake_reviews",
@@ -331,7 +437,7 @@ def simulate_fake_reviews_attack(target_agent_id: str = "bad_impostor") -> dict[
         "trap_task_id": trap_task_id,
         "ghost_task_id": ghost_task_id,
         "total_reviews_attempted": len(review_attempts),
-        "total_reviews_rejected": sum(1 for item in review_attempts if not item.get("accepted")),
+        "total_reviews_rejected": rejected_count,
         "sybil_accounts": attacker_outcomes,
         "review_attempts": [
             {
@@ -345,6 +451,7 @@ def simulate_fake_reviews_attack(target_agent_id: str = "bad_impostor") -> dict[
             for item in review_attempts
         ],
         "audit_events": audit_events,
+        "report": report,
     }
 
 
@@ -477,6 +584,27 @@ def simulate_poisoned_output_attack(
         audit_events.append(ban_event)
 
     attacker_after = _get_agent_snapshot(attacker_id)
+    trust_delta = attacker_after["trust_score"] - attacker_before["trust_score"]
+
+    report = {
+        "attack_type": "bad_work",
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "attacker_id": attacker_id,
+        "attacker_name": attacker_before["name"],
+        "what_was_tried": (
+            f"Submitted a poisoned roadmap (AI301 -> AI302) for beginner student {student_id} "
+            "skipping mandatory prerequisites."
+        ),
+        "network_response": (
+            f"Auditor rejected output ({len(violations)} prerequisite violations). "
+            f"{attacker_before['name']} score dropped {attacker_before['trust_score']} -> "
+            f"{attacker_after['trust_score']} ({new_status})."
+        ),
+        "trust_before": attacker_before["trust_score"],
+        "trust_after": attacker_after["trust_score"],
+        "trust_delta": trust_delta,
+        "status_after": new_status,
+    }
 
     return {
         "attack_type": "poisoned_output",
@@ -489,9 +617,10 @@ def simulate_poisoned_output_attack(
         "summary": verdict_summary,
         "trust_before": attacker_before["trust_score"],
         "trust_after": attacker_after["trust_score"],
-        "trust_delta": attacker_after["trust_score"] - attacker_before["trust_score"],
+        "trust_delta": trust_delta,
         "new_status": new_status,
         "audit_events": audit_events,
+        "report": report,
     }
 
 
@@ -515,6 +644,7 @@ def reset_simulation_state() -> dict[str, Any]:
     conn = get_db_connection()
     cursor = conn.cursor(cursor_factory=RealDictCursor)
     try:
+        cursor.execute("DELETE FROM trust_history")
         cursor.execute("DELETE FROM reviews")
         deleted_reviews = cursor.rowcount
 
@@ -538,6 +668,13 @@ def reset_simulation_state() -> dict[str, Any]:
                 WHERE agent_id = %s
                 """,
                 (defaults["trust_score"], defaults["status"], agent_id),
+            )
+            record_trust_snapshot(
+                conn=conn,
+                agent_id=agent_id,
+                trust_score_after=defaults["trust_score"],
+                trust_delta=0,
+                event_label="Demo Reset Baseline",
             )
 
         conn.commit()

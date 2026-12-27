@@ -31,6 +31,8 @@ export const api = {
   getSystemStatus: () => request('/system/status'),
   getAuditLogs: (limit = 60) => request(`/audit-logs?limit=${limit}`),
   getTrustGraph: () => request('/graph/trust'),
+  getTrustHistory: () => request('/agents/trust-history'),
+  getLatestAttackReports: (limit = 20) => request(`/reports/latest-attacks?limit=${limit}`),
   runTask: (studentId = 'stu_1') =>
     request('/tasks/run', {
       method: 'POST',
@@ -42,6 +44,10 @@ export const api = {
     }),
   resetDemo: () =>
     request('/simulate/reset', {
+      method: 'POST',
+    }),
+  approveAgent: (agentId) =>
+    request(`/agents/${encodeURIComponent(agentId)}/approve`, {
       method: 'POST',
     }),
   setAgentStatus: (agentId, status, reason = '') =>
