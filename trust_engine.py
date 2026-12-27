@@ -9,6 +9,8 @@ from __future__ import annotations
 import json
 from typing import Any, Optional
 
+from psycopg2.extras import RealDictCursor
+
 from db import get_db_connection
 
 
@@ -52,7 +54,7 @@ def adjust_trust(
     The caller owns transaction commit/rollback on ``conn`` so multiple updates
     can commit atomically.
     """
-    cursor = conn.cursor(dictionary=True)
+    cursor = conn.cursor(cursor_factory=RealDictCursor)
     try:
         cursor.execute(
             "SELECT trust_score FROM agents WHERE agent_id = %s FOR UPDATE",
@@ -78,10 +80,11 @@ def adjust_trust(
             """
             INSERT INTO audit_logs (agent_id, action, reason, trust_delta, severity)
             VALUES (%s, %s, %s, %s, %s)
+            RETURNING log_id
             """,
             (agent_id, action, reason, int(delta), severity),
         )
-        log_id = cursor.lastrowid
+        log_id = cursor.fetchone()["log_id"]
 
         return {
             "log_id": log_id,
@@ -106,17 +109,18 @@ def _record_audit_only(
     trust_delta: int = 0,
     severity: str = "WARNING",
 ) -> dict[str, Any]:
-    cursor = conn.cursor()
+    cursor = conn.cursor(cursor_factory=RealDictCursor)
     try:
         cursor.execute(
             """
             INSERT INTO audit_logs (agent_id, action, reason, trust_delta, severity)
             VALUES (%s, %s, %s, %s, %s)
+            RETURNING log_id
             """,
             (agent_id, action, reason, int(trust_delta), severity),
         )
         return {
-            "log_id": cursor.lastrowid,
+            "log_id": cursor.fetchone()["log_id"],
             "agent_id": agent_id,
             "action": action,
             "reason": reason,
@@ -136,16 +140,17 @@ def _insert_review_row(
     comment: str,
     accepted: bool,
 ) -> int:
-    cursor = conn.cursor()
+    cursor = conn.cursor(cursor_factory=RealDictCursor)
     try:
         cursor.execute(
             """
             INSERT INTO reviews (task_id, reviewer_id, target_agent_id, rating, comment, accepted)
             VALUES (%s, %s, %s, %s, %s, %s)
+            RETURNING review_id
             """,
-            (task_id, reviewer_id, target_agent_id, int(rating), comment, int(accepted)),
+            (task_id, reviewer_id, target_agent_id, int(rating), comment, bool(accepted)),
         )
-        return int(cursor.lastrowid)
+        return int(cursor.fetchone()["review_id"])
     finally:
         cursor.close()
 
@@ -179,7 +184,7 @@ def submit_review(
         raise ValueError("Rating must be an integer between 1 and 5.")
 
     conn = get_db_connection()
-    cursor = conn.cursor(dictionary=True)
+    cursor = conn.cursor(cursor_factory=RealDictCursor)
     try:
         # Ensure reviewer and target exist (required by FK constraints).
         cursor.execute(
@@ -332,7 +337,7 @@ def submit_review(
                 SUM(CASE WHEN reviewer_id = %s AND target_agent_id = %s THEN 1 ELSE 0 END) AS b_to_a
             FROM reviews
             WHERE accepted = TRUE
-              AND created_at >= (NOW() - INTERVAL %s MINUTE)
+              AND created_at >= (NOW() - (%s * INTERVAL '1 minute'))
               AND (
                     (reviewer_id = %s AND target_agent_id = %s)
                  OR (reviewer_id = %s AND target_agent_id = %s)

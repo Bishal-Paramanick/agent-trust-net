@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 from datetime import datetime
+import os
 import re
 from typing import Any, Literal
 
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
+from psycopg2.extras import RealDictCursor
 from pydantic import BaseModel, Field
 
 from data.edtech_catalog import get_student_profile, list_student_profiles
@@ -44,12 +46,12 @@ app = FastAPI(
     version="1.0.0",
 )
 
+cors_origins_env = os.getenv("CORS_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173")
+allowed_origins = [origin.strip() for origin in cors_origins_env.split(",") if origin.strip()]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "http://localhost:5173",
-        "http://127.0.0.1:5173",
-    ],
+    allow_origins=allowed_origins,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -100,7 +102,7 @@ def root() -> dict[str, Any]:
 def list_agents() -> list[dict[str, Any]]:
     """List all registered agents without exposing secrets."""
     conn = get_db_connection()
-    cursor = conn.cursor(dictionary=True)
+    cursor = conn.cursor(cursor_factory=RealDictCursor)
     try:
         cursor.execute(
             """
@@ -149,7 +151,7 @@ def update_agent_status(agent_id: str, payload: AgentStatusRequest) -> dict[str,
         "BANNED": "CRITICAL",
     }
     conn = get_db_connection()
-    cursor = conn.cursor(dictionary=True)
+    cursor = conn.cursor(cursor_factory=RealDictCursor)
     try:
         cursor.execute(
             "SELECT agent_id, status FROM agents WHERE agent_id = %s FOR UPDATE",
@@ -221,7 +223,7 @@ def toggle_emergency_stop(payload: EmergencyStopRequest) -> dict[str, Any]:
 def get_trust_graph() -> dict[str, Any]:
     """Return nodes and directed edges for trust/collusion graph visualization."""
     conn = get_db_connection()
-    cursor = conn.cursor(dictionary=True)
+    cursor = conn.cursor(cursor_factory=RealDictCursor)
     try:
         cursor.execute(
             """
@@ -391,9 +393,9 @@ def run_task(payload: TaskRunRequest) -> dict[str, Any]:
 
 @app.get("/tasks")
 def list_tasks(limit: int = Query(default=20, ge=1, le=100)) -> list[dict[str, Any]]:
-    """List recent tasks recorded in MySQL."""
+    """List recent tasks recorded in PostgreSQL."""
     conn = get_db_connection()
-    cursor = conn.cursor(dictionary=True)
+    cursor = conn.cursor(cursor_factory=RealDictCursor)
     try:
         cursor.execute(
             """
@@ -420,7 +422,7 @@ def list_tasks(limit: int = Query(default=20, ge=1, le=100)) -> list[dict[str, A
 def get_task(task_id: str) -> dict[str, Any]:
     """Fetch a single task receipt by ``task_id``."""
     conn = get_db_connection()
-    cursor = conn.cursor(dictionary=True)
+    cursor = conn.cursor(cursor_factory=RealDictCursor)
     try:
         cursor.execute(
             """
@@ -445,9 +447,9 @@ def get_task(task_id: str) -> dict[str, Any]:
 
 @app.get("/audit-logs")
 def list_audit_logs(limit: int = Query(default=50, ge=1, le=200)) -> list[dict[str, Any]]:
-    """Return recent audit logs from MySQL."""
+    """Return recent audit logs from PostgreSQL."""
     conn = get_db_connection()
-    cursor = conn.cursor(dictionary=True)
+    cursor = conn.cursor(cursor_factory=RealDictCursor)
     try:
         cursor.execute(
             """
@@ -495,13 +497,13 @@ def list_reviews(
         params.append(task_id)
     if accepted is not None:
         clauses.append("accepted = %s")
-        params.append(int(accepted))
+        params.append(bool(accepted))
 
     where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
     params.append(limit)
 
     conn = get_db_connection()
-    cursor = conn.cursor(dictionary=True)
+    cursor = conn.cursor(cursor_factory=RealDictCursor)
     try:
         cursor.execute(
             f"""

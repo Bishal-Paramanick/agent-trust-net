@@ -1,23 +1,193 @@
+"""PostgreSQL database connection helper for agent-trust-net."""
+
+from __future__ import annotations
+
 import os
-import mysql.connector
+from urllib.parse import urlparse
+
 from dotenv import load_dotenv
+import psycopg2
+from psycopg2.extras import RealDictCursor
 
 load_dotenv()
 
+
+def _get_database_url() -> str:
+    url = os.getenv("DATABASE_URL")
+    if not url:
+        raise RuntimeError(
+            "DATABASE_URL environment variable is not set. "
+            "Configure your PostgreSQL connection string in .env or host settings."
+        )
+    return url
+
+
 def get_db_connection():
-    return mysql.connector.connect(
-        host=os.getenv("DB_HOST", "localhost"),
-        port=int(os.getenv("DB_PORT", 3306)),
-        user=os.getenv("DB_USER", "root"),
-        password=os.getenv("DB_PASSWORD"),
-        database=os.getenv("DB_NAME", "agent_trust_net")
-    )
+    """Open a transactional psycopg2 connection respecting SSL for Aiven PostgreSQL."""
+    database_url = _get_database_url()
+    connect_kwargs = {}
+    parsed = urlparse(database_url)
+    host = (parsed.hostname or "").lower()
+    if "sslmode=" not in (parsed.query or "").lower() and host not in {
+        "localhost",
+        "127.0.0.1",
+        "::1",
+    }:
+        connect_kwargs["sslmode"] = "require"
+
+    conn = psycopg2.connect(database_url, **connect_kwargs)
+    conn.autocommit = False
+    return conn
+
+
+def init_db() -> None:
+    """Idempotently ensure tables and default seeded agents exist without dropping data."""
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    try:
+        cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS agents (
+                agent_id VARCHAR(50) PRIMARY KEY,
+                name VARCHAR(100) NOT NULL,
+                owner VARCHAR(100) NOT NULL,
+                capabilities JSONB NOT NULL,
+                permissions JSONB NOT NULL,
+                public_key_or_secret VARCHAR(255) NOT NULL,
+                trust_score INT DEFAULT 50 CHECK (trust_score BETWEEN 0 AND 100),
+                status VARCHAR(20) DEFAULT 'ACTIVE' CHECK (status IN ('ACTIVE', 'PAUSED', 'BANNED')),
+                is_attacker BOOLEAN DEFAULT FALSE,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """
+        )
+        cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS tasks (
+                task_id VARCHAR(50) PRIMARY KEY,
+                description TEXT NOT NULL,
+                requester_id VARCHAR(50) REFERENCES agents(agent_id),
+                worker_id VARCHAR(50) REFERENCES agents(agent_id),
+                status VARCHAR(20) DEFAULT 'PENDING' CHECK (status IN ('PENDING', 'COMPLETED', 'REJECTED')),
+                output_summary TEXT,
+                signature_verified BOOLEAN DEFAULT FALSE,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """
+        )
+        cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS reviews (
+                review_id SERIAL PRIMARY KEY,
+                task_id VARCHAR(50) NOT NULL REFERENCES tasks(task_id),
+                reviewer_id VARCHAR(50) NOT NULL REFERENCES agents(agent_id),
+                target_agent_id VARCHAR(50) NOT NULL REFERENCES agents(agent_id),
+                rating INT CHECK (rating BETWEEN 1 AND 5),
+                comment TEXT,
+                accepted BOOLEAN DEFAULT TRUE,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """
+        )
+        cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS audit_logs (
+                log_id SERIAL PRIMARY KEY,
+                agent_id VARCHAR(50),
+                action VARCHAR(100) NOT NULL,
+                reason TEXT NOT NULL,
+                trust_delta INT DEFAULT 0,
+                severity VARCHAR(20) DEFAULT 'INFO' CHECK (severity IN ('INFO', 'WARNING', 'CRITICAL')),
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """
+        )
+
+        seeded_agents = [
+            (
+                "agent_scout",
+                "Scout",
+                "Team-EdTech",
+                '["research", "data_gathering"]',
+                '["read_catalog", "discover_agents"]',
+                "secret_scout_123",
+                70,
+                "ACTIVE",
+                False,
+            ),
+            (
+                "agent_analyst",
+                "Analyst",
+                "Team-EdTech",
+                '["analysis", "roadmap_planning"]',
+                '["draft_plan", "handoff_task"]',
+                "secret_analyst_456",
+                75,
+                "ACTIVE",
+                False,
+            ),
+            (
+                "agent_auditor",
+                "Auditor",
+                "Team-EdTech",
+                '["verification", "fact_check"]',
+                '["approve_task", "penalize_agent"]',
+                "secret_auditor_789",
+                85,
+                "ACTIVE",
+                False,
+            ),
+            (
+                "bad_impostor",
+                "Shadow",
+                "Unknown",
+                '["analysis"]',
+                '["draft_plan"]',
+                "wrong_secret_000",
+                40,
+                "ACTIVE",
+                True,
+            ),
+            (
+                "bad_sybil_1",
+                "Bot-1",
+                "SybilRing",
+                '["review"]',
+                '["submit_review"]',
+                "sybil_secret_1",
+                10,
+                "ACTIVE",
+                True,
+            ),
+        ]
+        for row in seeded_agents:
+            cursor.execute(
+                """
+                INSERT INTO agents (
+                    agent_id, name, owner, capabilities, permissions,
+                    public_key_or_secret, trust_score, status, is_attacker
+                )
+                VALUES (%s, %s, %s, %s::jsonb, %s::jsonb, %s, %s, %s, %s)
+                ON CONFLICT (agent_id) DO NOTHING
+                """,
+                row,
+            )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        cursor.close()
+        conn.close()
+
 
 if __name__ == "__main__":
     conn = get_db_connection()
-    cursor = conn.cursor(dictionary=True)
-    cursor.execute("SELECT agent_id, name, trust_score, status, is_attacker FROM agents;")
-    for row in cursor.fetchall():
-        print(row)
-    cursor.close()
-    conn.close()
+    cursor = conn.cursor(cursor_factory=RealDictCursor)
+    try:
+        cursor.execute("SELECT agent_id, name, trust_score, status, is_attacker FROM agents;")
+        for row in cursor.fetchall():
+            print(dict(row))
+    finally:
+        cursor.close()
+        conn.close()

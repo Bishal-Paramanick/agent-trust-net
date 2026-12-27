@@ -2,7 +2,7 @@
 
 Zero hardcoded agent IDs are used anywhere in this module. Every hop
 dynamically discovers the highest-trust ACTIVE agent for its required
-capability from MySQL, verifies the previous hop's JWT signature against
+capability from PostgreSQL, verifies the previous hop's JWT signature against
 the issuer's DB secret, records audit logs, and updates trust scores.
 """
 
@@ -16,6 +16,7 @@ import uuid
 
 import jwt
 from langgraph.graph import END, START, StateGraph
+from psycopg2.extras import RealDictCursor
 
 from auth import create_agent_token, peek_token_issuer, verify_agent_token
 from data.edtech_catalog import (
@@ -172,9 +173,9 @@ def _sanitize_agent_row(row: dict[str, Any]) -> dict[str, Any]:
 
 
 def discover_agent(capability: str, min_trust: int = DEFAULT_MIN_TRUST) -> Optional[dict[str, Any]]:
-    """Query MySQL for the highest-trust ACTIVE agent matching ``capability``."""
+    """Query PostgreSQL for the highest-trust ACTIVE agent matching ``capability``."""
     conn = get_db_connection()
-    cursor = conn.cursor(dictionary=True)
+    cursor = conn.cursor(cursor_factory=RealDictCursor)
     try:
         cursor.execute(
             """
@@ -183,7 +184,7 @@ def discover_agent(capability: str, min_trust: int = DEFAULT_MIN_TRUST) -> Optio
             FROM agents
             WHERE status = 'ACTIVE'
               AND trust_score >= %s
-              AND JSON_CONTAINS(capabilities, JSON_QUOTE(%s))
+              AND (capabilities::jsonb) ? %s
             ORDER BY trust_score DESC
             LIMIT 1
             """,
@@ -199,7 +200,7 @@ def discover_agent(capability: str, min_trust: int = DEFAULT_MIN_TRUST) -> Optio
 def _get_agent_auth_record(agent_id: str) -> Optional[dict[str, Any]]:
     """Internal-only lookup for cryptographic signing and signature verification."""
     conn = get_db_connection()
-    cursor = conn.cursor(dictionary=True)
+    cursor = conn.cursor(cursor_factory=RealDictCursor)
     try:
         cursor.execute(
             """
@@ -229,17 +230,18 @@ def _log_audit(
 ) -> dict[str, Any]:
     """Insert an audit record into ``audit_logs`` and return its summary dict."""
     conn = get_db_connection()
-    cursor = conn.cursor()
+    cursor = conn.cursor(cursor_factory=RealDictCursor)
     try:
         cursor.execute(
             """
             INSERT INTO audit_logs (agent_id, action, reason, trust_delta, severity)
             VALUES (%s, %s, %s, %s, %s)
+            RETURNING log_id
             """,
             (agent_id, action, reason, trust_delta, severity),
         )
+        log_id = cursor.fetchone()["log_id"]
         conn.commit()
-        log_id = cursor.lastrowid
     finally:
         cursor.close()
         conn.close()
@@ -274,13 +276,13 @@ def _upsert_task(
                 status, output_summary, signature_verified
             )
             VALUES (%s, %s, %s, %s, %s, %s, %s)
-            ON DUPLICATE KEY UPDATE
-                description = VALUES(description),
-                requester_id = VALUES(requester_id),
-                worker_id = VALUES(worker_id),
-                status = VALUES(status),
-                output_summary = VALUES(output_summary),
-                signature_verified = VALUES(signature_verified)
+            ON CONFLICT (task_id) DO UPDATE SET
+                description = EXCLUDED.description,
+                requester_id = EXCLUDED.requester_id,
+                worker_id = EXCLUDED.worker_id,
+                status = EXCLUDED.status,
+                output_summary = EXCLUDED.output_summary,
+                signature_verified = EXCLUDED.signature_verified
             """,
             (
                 task_id,
@@ -289,7 +291,7 @@ def _upsert_task(
                 worker_id,
                 status,
                 output_summary,
-                int(signature_verified),
+                bool(signature_verified),
             ),
         )
         conn.commit()
@@ -324,7 +326,7 @@ def _update_task_outcome(
                 SET status = %s, output_summary = %s, signature_verified = %s
                 WHERE task_id = %s
                 """,
-                (status, output_summary, int(signature_verified), task_id),
+                (status, output_summary, bool(signature_verified), task_id),
             )
         conn.commit()
     finally:
@@ -364,7 +366,7 @@ def _identify_actual_token_signer(token: Optional[str]) -> Optional[str]:
     if not token:
         return None
     conn = get_db_connection()
-    cursor = conn.cursor(dictionary=True)
+    cursor = conn.cursor(cursor_factory=RealDictCursor)
     try:
         cursor.execute("SELECT agent_id, public_key_or_secret FROM agents")
         rows = cursor.fetchall()
@@ -434,7 +436,7 @@ def _verify_handoff_jwt(
     token: Optional[str],
     expected_agent_id: Optional[str] = None,
 ) -> tuple[bool, Optional[dict[str, Any]], Optional[str]]:
-    """Verify a handoff JWT against the issuer's secret stored in MySQL."""
+    """Verify a handoff JWT against the issuer's secret stored in PostgreSQL."""
     if not token:
         return False, None, "Missing handoff JWT token."
 

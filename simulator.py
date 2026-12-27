@@ -2,13 +2,15 @@
 
 Every simulation routes through the real verification paths (``analyst_node``,
 ``auditor_node``, and ``trust_engine.submit_review``) so judges see live
-defense mechanisms, MySQL updates, audit trails, and automatic banning.
+defense mechanisms, PostgreSQL updates, audit trails, and automatic banning.
 """
 
 from __future__ import annotations
 
 from typing import Any, Optional
 import uuid
+
+from psycopg2.extras import RealDictCursor
 
 from auth import create_agent_token
 from data.edtech_catalog import (
@@ -52,7 +54,7 @@ SUPPORTED_ATTACK_TYPES = ("impersonation", "fake_reviews", "poisoned_output")
 
 def _get_agent_snapshot(agent_id: str) -> Optional[dict[str, Any]]:
     conn = get_db_connection()
-    cursor = conn.cursor(dictionary=True)
+    cursor = conn.cursor(cursor_factory=RealDictCursor)
     try:
         cursor.execute(
             """
@@ -74,7 +76,7 @@ def _get_agent_snapshot(agent_id: str) -> Optional[dict[str, Any]]:
 def _maybe_auto_ban(agent_id: str, trigger_reason: str) -> tuple[str, Optional[dict[str, Any]]]:
     """Set ``status = 'BANNED'`` if ``trust_score <= 0`` and log ``AUTO_BANNED``."""
     conn = get_db_connection()
-    cursor = conn.cursor(dictionary=True)
+    cursor = conn.cursor(cursor_factory=RealDictCursor)
     try:
         cursor.execute(
             "SELECT trust_score, status FROM agents WHERE agent_id = %s FOR UPDATE",
@@ -99,10 +101,11 @@ def _maybe_auto_ban(agent_id: str, trigger_reason: str) -> tuple[str, Optional[d
                 """
                 INSERT INTO audit_logs (agent_id, action, reason, trust_delta, severity)
                 VALUES (%s, %s, %s, %s, %s)
+                RETURNING log_id
                 """,
                 (agent_id, "AUTO_BANNED", reason, 0, "CRITICAL"),
             )
-            log_id = cursor.lastrowid
+            log_id = cursor.fetchone()["log_id"]
             conn.commit()
             return "BANNED", {
                 "log_id": log_id,
@@ -131,11 +134,12 @@ def _ensure_sybil_accounts() -> list[str]:
         for agent_id, name, secret in SPAWNED_SYBILS:
             cursor.execute(
                 """
-                INSERT IGNORE INTO agents (
+                INSERT INTO agents (
                     agent_id, name, owner, capabilities, permissions,
                     public_key_or_secret, trust_score, status, is_attacker
                 )
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                VALUES (%s, %s, %s, %s::jsonb, %s::jsonb, %s, %s, %s, %s)
+                ON CONFLICT (agent_id) DO NOTHING
                 """,
                 (
                     agent_id,
@@ -146,7 +150,7 @@ def _ensure_sybil_accounts() -> list[str]:
                     secret,
                     10,
                     "ACTIVE",
-                    1,
+                    True,
                 ),
             )
             spawned.append(agent_id)
@@ -509,7 +513,7 @@ def run_attack_simulation(attack_type: str) -> dict[str, Any]:
 def reset_simulation_state() -> dict[str, Any]:
     """Restore seeded agents to initial trust/status and clear simulated records."""
     conn = get_db_connection()
-    cursor = conn.cursor(dictionary=True)
+    cursor = conn.cursor(cursor_factory=RealDictCursor)
     try:
         cursor.execute("DELETE FROM reviews")
         deleted_reviews = cursor.rowcount
@@ -521,7 +525,8 @@ def reset_simulation_state() -> dict[str, Any]:
         deleted_logs = cursor.rowcount
 
         cursor.execute(
-            "DELETE FROM agents WHERE agent_id LIKE 'bad_sybil_%' AND agent_id <> 'bad_sybil_1'"
+            "DELETE FROM agents WHERE agent_id LIKE %s AND agent_id <> %s",
+            ("bad_sybil_%", "bad_sybil_1"),
         )
         deleted_spawned_sybils = cursor.rowcount
 
