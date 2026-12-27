@@ -1,10 +1,10 @@
 # AGENT-TRUST-NET: Multi-Agent Trust Governance, Anti-Cheat & Orchestration Platform
 
-[![FastAPI](https://img.shields.io/badge/Backend-FastAPI_0.169-009688?style=flat-square&logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com)
-[![LangGraph](https://img.shields.io/badge/Orchestration-LangGraph_1.3-1C3C3C?style=flat-square)](https://www.langchain.com/langgraph)
-[![PostgreSQL](https://img.shields.io/badge/Database-Aiven_PostgreSQL-336791?style=flat-square&logo=postgresql&logoColor=white)](https://aiven.io)
-[![React](https://img.shields.io/badge/Frontend-React_19_+_Vite_6-61DAFB?style=flat-square&logo=react&logoColor=black)](https://react.dev)
-[![Auth](https://img.shields.io/badge/Identity-PyJWT_HS256-000000?style=flat-square&logo=jsonwebtokens&logoColor=white)](https://pyjwt.readthedocs.io)
+![FastAPI](https://img.shields.io/badge/FastAPI-009688?style=for-the-badge&logo=fastapi&logoColor=white)
+![LangGraph](https://img.shields.io/badge/LangGraph-1C3C3C?style=for-the-badge)
+![PostgreSQL](https://img.shields.io/badge/PostgreSQL-4169E1?style=for-the-badge&logo=postgresql&logoColor=white)
+![React](https://img.shields.io/badge/React-20232A?style=for-the-badge&logo=react&logoColor=61DAFB)
+![JWT](https://img.shields.io/badge/Auth-JWT-000000?style=for-the-badge&logo=jsonwebtokens&logoColor=white)
 
 ---
 
