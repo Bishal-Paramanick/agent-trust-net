@@ -55,7 +55,7 @@ def init_db() -> None:
                 permissions JSONB NOT NULL,
                 public_key_or_secret VARCHAR(255) NOT NULL,
                 trust_score INT DEFAULT 50 CHECK (trust_score BETWEEN 0 AND 100),
-                status VARCHAR(20) DEFAULT 'ACTIVE' CHECK (status IN ('ACTIVE', 'PAUSED', 'BANNED')),
+                status VARCHAR(20) DEFAULT 'ACTIVE' CHECK (status IN ('ACTIVE', 'PROBATION', 'PAUSED', 'BANNED')),
                 is_attacker BOOLEAN DEFAULT FALSE,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
@@ -100,6 +100,30 @@ def init_db() -> None:
                 severity VARCHAR(20) DEFAULT 'INFO' CHECK (severity IN ('INFO', 'WARNING', 'CRITICAL')),
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
+            """
+        )
+
+        cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS trust_history (
+                id SERIAL PRIMARY KEY,
+                agent_id VARCHAR(50) NOT NULL REFERENCES agents(agent_id) ON DELETE CASCADE,
+                trust_score_after INT NOT NULL CHECK (trust_score_after BETWEEN 0 AND 100),
+                trust_delta INT NOT NULL DEFAULT 0,
+                event_label VARCHAR(120) NOT NULL,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """
+        )
+
+        # Safely upgrade existing agents_status_check constraint to include PROBATION.
+        cursor.execute(
+            "ALTER TABLE agents DROP CONSTRAINT IF EXISTS agents_status_check"
+        )
+        cursor.execute(
+            """
+            ALTER TABLE agents ADD CONSTRAINT agents_status_check
+            CHECK (status IN ('ACTIVE', 'PROBATION', 'PAUSED', 'BANNED'))
             """
         )
 
@@ -172,6 +196,64 @@ def init_db() -> None:
                 """,
                 row,
             )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        cursor.close()
+        conn.close()
+
+
+def ensure_schema_extensions() -> None:
+    """Idempotently migrate existing databases for PROBATION and trust_history.
+
+    Never drops tables or touches tables outside agent-trust-net.
+    """
+    conn = get_db_connection()
+    cursor = conn.cursor(cursor_factory=RealDictCursor)
+    try:
+        cursor.execute(
+            "ALTER TABLE agents DROP CONSTRAINT IF EXISTS agents_status_check"
+        )
+        cursor.execute(
+            """
+            ALTER TABLE agents ADD CONSTRAINT agents_status_check
+            CHECK (status IN ('ACTIVE', 'PROBATION', 'PAUSED', 'BANNED'))
+            """
+        )
+        cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS trust_history (
+                id SERIAL PRIMARY KEY,
+                agent_id VARCHAR(50) NOT NULL REFERENCES agents(agent_id) ON DELETE CASCADE,
+                trust_score_after INT NOT NULL CHECK (trust_score_after BETWEEN 0 AND 100),
+                trust_delta INT NOT NULL DEFAULT 0,
+                event_label VARCHAR(120) NOT NULL,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """
+        )
+
+        # Seed baseline trust_history points for any agent lacking history rows.
+        cursor.execute(
+            """
+            SELECT a.agent_id, a.trust_score
+            FROM agents a
+            WHERE NOT EXISTS (
+                SELECT 1 FROM trust_history th WHERE th.agent_id = a.agent_id
+            )
+            """
+        )
+        for row in cursor.fetchall():
+            cursor.execute(
+                """
+                INSERT INTO trust_history (agent_id, trust_score_after, trust_delta, event_label)
+                VALUES (%s, %s, %s, %s)
+                """,
+                (row["agent_id"], int(row["trust_score"]), 0, "Initial Baseline"),
+            )
+
         conn.commit()
     except Exception:
         conn.rollback()

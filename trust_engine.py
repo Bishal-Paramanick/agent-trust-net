@@ -24,10 +24,117 @@ IMPERSONATION_ATTEMPT_DELTA = -40
 FAKE_REVIEW_ATTEMPT_DELTA = -10
 SYBIL_CLUSTER_FLAG_DELTA = -15
 
+PROBATION_THRESHOLD = 30
 REVIEW_WINDOW_MINUTES = 10
 MAX_REVIEWS_PER_PAIR_IN_WINDOW = 2
+MAX_REVIEWS_PER_DAY = 2
 MIN_MUTUAL_REVIEWS_TO_FLAG_SYBIL = 2
 MAX_REVIEW_RAW_DELTA = 4  # rating 1..5 -> signal -2..+2 -> raw_delta -4..+4
+INACTIVITY_DECAY_DAYS = 7
+
+
+def _event_label_for_action(action: str) -> str:
+    labels = {
+        "VERIFIED_TASK": "Verified Task (+5)",
+        "FAILED_AUDIT": "Failed Audit (-25)",
+        "IMPERSONATION_ATTEMPT": "Impersonation Blocked (-40)",
+        "FAKE_REVIEW_BLOCKED": "Fake Review Blocked (-10)",
+        "SYBIL_CLUSTER_FLAGGED": "Sybil Cluster Flagged (-15)",
+        "WEIGHTED_REVIEW": "Weighted Peer Review",
+        "AUTO_QUARANTINE": "Auto-Quarantined (PROBATION)",
+        "AUTO_BANNED": "Auto-Banned",
+        "ADMIN_APPROVED": "Approved by Operator",
+    }
+    return labels.get(action, action.replace("_", " ").title())
+
+
+def record_trust_snapshot(
+    conn,
+    agent_id: str,
+    trust_score_after: int,
+    trust_delta: int,
+    event_label: str,
+) -> int:
+    """Append a time-series trust score snapshot inside the caller's transaction."""
+    cursor = conn.cursor(cursor_factory=RealDictCursor)
+    try:
+        cursor.execute(
+            """
+            INSERT INTO trust_history (agent_id, trust_score_after, trust_delta, event_label)
+            VALUES (%s, %s, %s, %s)
+            RETURNING id
+            """,
+            (agent_id, max(0, min(100, int(trust_score_after))), int(trust_delta), event_label[:120]),
+        )
+        return int(cursor.fetchone()["id"])
+    finally:
+        cursor.close()
+
+
+def enrich_agents_with_metrics(conn, agents: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Attach daily review rate-limit counters and decay status to sanitized agent dicts."""
+    if not agents:
+        return agents
+
+    agent_ids = [a["agent_id"] for a in agents]
+    cursor = conn.cursor(cursor_factory=RealDictCursor)
+    try:
+        cursor.execute(
+            """
+            SELECT reviewer_id, COUNT(*) AS cnt
+            FROM reviews
+            WHERE accepted = TRUE
+              AND created_at >= DATE_TRUNC('day', NOW())
+              AND reviewer_id = ANY(%s)
+            GROUP BY reviewer_id
+            """,
+            (agent_ids,),
+        )
+        reviews_today = {row["reviewer_id"]: int(row["cnt"]) for row in cursor.fetchall()}
+
+        cursor.execute(
+            """
+            SELECT worker_id AS agent_id, MAX(created_at) AS last_active
+            FROM tasks
+            WHERE status = 'COMPLETED'
+              AND worker_id = ANY(%s)
+            GROUP BY worker_id
+            """,
+            (agent_ids,),
+        )
+        last_task = {row["agent_id"]: row["last_active"] for row in cursor.fetchall()}
+    finally:
+        cursor.close()
+
+    enriched: list[dict[str, Any]] = []
+    for agent in agents:
+        aid = agent["agent_id"]
+        used_today = reviews_today.get(aid, 0)
+        score = int(agent.get("trust_score", 0))
+        status = agent.get("status", "ACTIVE")
+        has_recent_activity = last_task.get(aid) is not None
+
+        if status in {"PROBATION", "BANNED"} or score < 40 or used_today >= MAX_REVIEWS_PER_DAY:
+            decay_status = "At Risk"
+        elif score < 60 and not has_recent_activity:
+            decay_status = "At Risk"
+        else:
+            decay_status = "Stable"
+
+        enriched.append(
+            {
+                **agent,
+                "reviews_used_today": used_today,
+                "max_reviews_per_day": MAX_REVIEWS_PER_DAY,
+                "decay_status": decay_status,
+                "decay_note": (
+                    f"Inactive > {INACTIVITY_DECAY_DAYS}d or low-diversity reviews trigger slow decay"
+                    if decay_status == "At Risk"
+                    else "Healthy activity and score margin"
+                ),
+            }
+        )
+    return enriched
 
 
 def _parse_json_field(value: Any) -> Any:
@@ -57,7 +164,7 @@ def adjust_trust(
     cursor = conn.cursor(cursor_factory=RealDictCursor)
     try:
         cursor.execute(
-            "SELECT trust_score FROM agents WHERE agent_id = %s FOR UPDATE",
+            "SELECT trust_score, status FROM agents WHERE agent_id = %s FOR UPDATE",
             (agent_id,),
         )
         row = cursor.fetchone()
@@ -65,6 +172,7 @@ def adjust_trust(
             raise LookupError(f"Agent '{agent_id}' not found.")
 
         previous_trust = int(row["trust_score"])
+        current_status = row["status"]
         new_trust = max(0, min(100, previous_trust + int(delta)))
 
         cursor.execute(
@@ -86,6 +194,34 @@ def adjust_trust(
         )
         log_id = cursor.fetchone()["log_id"]
 
+        record_trust_snapshot(
+            conn=conn,
+            agent_id=agent_id,
+            trust_score_after=new_trust,
+            trust_delta=int(delta),
+            event_label=_event_label_for_action(action),
+        )
+
+        status_changed_to = None
+        if 0 < new_trust < PROBATION_THRESHOLD and current_status == "ACTIVE":
+            cursor.execute(
+                "UPDATE agents SET status = 'PROBATION' WHERE agent_id = %s",
+                (agent_id,),
+            )
+            quarantine_reason = (
+                f"Auto-quarantined '{agent_id}': trust score dropped to {new_trust} "
+                f"(< {PROBATION_THRESHOLD}). Reviews and new task assignments are blocked "
+                "until a human operator approves restoration."
+            )
+            cursor.execute(
+                """
+                INSERT INTO audit_logs (agent_id, action, reason, trust_delta, severity)
+                VALUES (%s, %s, %s, %s, %s)
+                """,
+                (agent_id, "AUTO_QUARANTINE", quarantine_reason, 0, "WARNING"),
+            )
+            status_changed_to = "PROBATION"
+
         return {
             "log_id": log_id,
             "agent_id": agent_id,
@@ -96,6 +232,7 @@ def adjust_trust(
             "severity": severity,
             "previous_trust": previous_trust,
             "new_trust": new_trust,
+            "status_changed_to": status_changed_to,
         }
     finally:
         cursor.close()
@@ -203,6 +340,75 @@ def submit_review(
 
         reviewer = agents_by_id[reviewer_id]
         target = agents_by_id[target_agent_id]
+
+        # Guard 0: PROBATION agents are blocked from submitting reviews (403).
+        if reviewer.get("status") == "PROBATION":
+            msg = (
+                f"Agent '{reviewer['name']}' is in PROBATION (score below "
+                f"{PROBATION_THRESHOLD}) and cannot submit reviews until approved by an operator."
+            )
+            _record_audit_only(
+                conn,
+                reviewer_id,
+                "PROBATION_REVIEW_BLOCKED",
+                msg,
+                trust_delta=0,
+                severity="WARNING",
+            )
+            conn.commit()
+            raise PermissionError(msg)
+
+        # Daily review rate-limit counter per reviewer.
+        cursor.execute(
+            """
+            SELECT COUNT(*) AS cnt
+            FROM reviews
+            WHERE reviewer_id = %s
+              AND accepted = TRUE
+              AND created_at >= DATE_TRUNC('day', NOW())
+            """,
+            (reviewer_id,),
+        )
+        used_today = int(cursor.fetchone()["cnt"])
+        if used_today >= MAX_REVIEWS_PER_DAY:
+            cursor.execute(
+                "SELECT task_id FROM tasks WHERE task_id = %s LIMIT 1",
+                (task_id,),
+            )
+            has_task = cursor.fetchone() is not None
+            review_id = None
+            if has_task:
+                review_id = _insert_review_row(
+                    conn, task_id, reviewer_id, target_agent_id, rating, comment, accepted=False
+                )
+            reason = (
+                f"Daily review limit reached: '{reviewer_id}' already submitted "
+                f"{used_today}/{MAX_REVIEWS_PER_DAY} accepted reviews today."
+            )
+            audit_entry = _record_audit_only(
+                conn,
+                reviewer_id,
+                "DAILY_REVIEW_LIMIT_EXCEEDED",
+                reason,
+                trust_delta=0,
+                severity="WARNING",
+            )
+            conn.commit()
+            return {
+                "accepted": False,
+                "guard": "DAILY_REVIEW_LIMIT_EXCEEDED",
+                "reason": reason,
+                "review_id": review_id,
+                "review_persisted": has_task,
+                "task_id": task_id,
+                "reviewer_id": reviewer_id,
+                "target_agent_id": target_agent_id,
+                "rating": rating,
+                "reviews_used_today": used_today,
+                "max_reviews_per_day": MAX_REVIEWS_PER_DAY,
+                "trust_updates": [],
+                "audit_entry": audit_entry,
+            }
 
         # ------------------------------------------------------------------
         # Check 1: Transaction Receipt Guard
