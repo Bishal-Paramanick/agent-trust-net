@@ -10,6 +10,11 @@ from pydantic import BaseModel, Field
 
 from data.edtech_catalog import get_student_profile, list_student_profiles
 from db import get_db_connection
+from simulator import (
+    SUPPORTED_ATTACK_TYPES,
+    reset_simulation_state,
+    run_attack_simulation,
+)
 from trust_engine import (
     FAILED_AUDIT_DELTA,
     FAKE_REVIEW_ATTEMPT_DELTA,
@@ -281,3 +286,29 @@ def get_trust_policy() -> dict[str, Any]:
             "delta_formula": f"trust_delta = round(((rating - 3) * {MAX_REVIEW_RAW_DELTA // 2}) * weight)",
         },
     }
+
+
+@app.post("/simulate/attack/{attack_type}")
+def simulate_attack(attack_type: str) -> dict[str, Any]:
+    """Trigger a live attack simulation routed through real defense middleware."""
+    try:
+        return run_attack_simulation(attack_type)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail=str(exc),
+        ) from exc
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@app.post("/simulate/reset")
+def reset_simulation() -> dict[str, Any]:
+    """Reset the database to its clean seeded state for demo reruns."""
+    return reset_simulation_state()
+
+
+@app.get("/simulate/attacks")
+def list_supported_attacks() -> dict[str, Any]:
+    """List available one-click attack simulations."""
+    return {"attack_types": list(SUPPORTED_ATTACK_TYPES)}
