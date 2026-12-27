@@ -29,6 +29,7 @@ from workflow import (
     analyst_node,
     auditor_node,
     discover_agent,
+    set_emergency_stop,
 )
 
 
@@ -535,6 +536,7 @@ def reset_simulation_state() -> dict[str, Any]:
             )
 
         conn.commit()
+        set_emergency_stop(False, reason="Cleared during demo reset.", log=False)
 
         cursor.execute(
             """

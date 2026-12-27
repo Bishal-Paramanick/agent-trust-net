@@ -8,8 +8,9 @@ the issuer's DB secret, records audit logs, and updates trust scores.
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timezone
 import json
+import threading
 from typing import Any, Optional, TypedDict
 import uuid
 
@@ -33,6 +34,98 @@ from trust_engine import (
 
 
 DEFAULT_MIN_TRUST = 50
+
+
+_EMERGENCY_STOP_LOCK = threading.Lock()
+EMERGENCY_STOP: dict[str, Any] = {
+    "active": False,
+    "reason": None,
+    "updated_at": None,
+}
+
+
+def get_emergency_stop_state() -> dict[str, Any]:
+    """Return a thread-safe snapshot of the global Emergency Stop flag."""
+    with _EMERGENCY_STOP_LOCK:
+        return dict(EMERGENCY_STOP)
+
+
+def is_emergency_stop_active() -> bool:
+    with _EMERGENCY_STOP_LOCK:
+        return bool(EMERGENCY_STOP["active"])
+
+
+def set_emergency_stop(
+    active: bool,
+    reason: Optional[str] = None,
+    log: bool = True,
+) -> dict[str, Any]:
+    """Flip the global Emergency Stop flag and optionally record it in ``audit_logs``."""
+    now_iso = datetime.now(timezone.utc).isoformat()
+    clean_reason = reason.strip() if reason and reason.strip() else (
+        "Global Emergency Stop engaged by operator."
+        if active
+        else "Global Emergency Stop cleared by operator."
+    )
+    with _EMERGENCY_STOP_LOCK:
+        EMERGENCY_STOP["active"] = bool(active)
+        EMERGENCY_STOP["reason"] = clean_reason if active else None
+        EMERGENCY_STOP["updated_at"] = now_iso
+        snapshot = dict(EMERGENCY_STOP)
+
+    if log:
+        action = "EMERGENCY_STOP_ENGAGED" if active else "EMERGENCY_STOP_CLEARED"
+        severity = "CRITICAL" if active else "INFO"
+        _log_audit(None, action, clean_reason, trust_delta=0, severity=severity)
+
+    return snapshot
+
+
+def _emergency_halt_response(
+    state: WorkflowState,
+    node_name: str,
+    requester_id: Optional[str] = None,
+    worker_id: Optional[str] = None,
+) -> dict[str, Any]:
+    """Short-circuit a LangGraph node when global Emergency Stop is active."""
+    task_id = state["task_id"]
+    stop_state = get_emergency_stop_state()
+    stop_reason = stop_state.get("reason") or "Global Emergency Stop engaged."
+    audit_reason = (
+        f"[Task {task_id}] Halted by global Emergency Stop in '{node_name}'. "
+        f"Reason: {stop_reason}"
+    )
+    audit_trail = list(state.get("audit_trail", []))
+    audit_trail.append(
+        _log_audit(
+            worker_id or requester_id,
+            "EMERGENCY_STOP_HALT",
+            audit_reason,
+            trust_delta=0,
+            severity="CRITICAL",
+        )
+    )
+    _upsert_task(
+        task_id=task_id,
+        description=f"Task halted by global Emergency Stop for student {state.get('student_id')}",
+        requester_id=requester_id,
+        worker_id=worker_id,
+        status="REJECTED",
+        output_summary="Halted by global Emergency Stop",
+        signature_verified=False,
+    )
+    return {
+        "auditor_result": {
+            **(state.get("auditor_result") or {}),
+            "passed": False,
+            "halted": True,
+            "reason": "Halted by global Emergency Stop",
+            "violations": [],
+        },
+        "handoff_tokens": dict(state.get("handoff_tokens", {})),
+        "audit_trail": audit_trail,
+        "status": "REJECTED",
+    }
 
 
 class WorkflowState(TypedDict):
@@ -381,6 +474,9 @@ def _verify_handoff_jwt(
 
 def scout_node(state: WorkflowState) -> dict[str, Any]:
     """Node 1: Discover data_gathering agent, sign handoff JWT, load student + catalog."""
+    if is_emergency_stop_active():
+        return _emergency_halt_response(state, "scout_node")
+
     task_id = state["task_id"]
     student_id = state["student_id"]
     min_trust = int(state.get("min_trust", DEFAULT_MIN_TRUST))
@@ -466,6 +562,10 @@ def scout_node(state: WorkflowState) -> dict[str, Any]:
 
 def analyst_node(state: WorkflowState) -> dict[str, Any]:
     """Node 2: Discover roadmap_planning agent, verify Scout JWT, build roadmap, upsert task."""
+    if is_emergency_stop_active():
+        scout_agent_id = ((state.get("scout_data") or {}).get("agent") or {}).get("agent_id")
+        return _emergency_halt_response(state, "analyst_node", requester_id=scout_agent_id)
+
     task_id = state["task_id"]
     min_trust = int(state.get("min_trust", DEFAULT_MIN_TRUST))
     scout_data = state.get("scout_data", {})
@@ -604,6 +704,13 @@ def analyst_node(state: WorkflowState) -> dict[str, Any]:
 
 def auditor_node(state: WorkflowState) -> dict[str, Any]:
     """Node 3: Discover fact_check agent, verify Analyst JWT, audit prerequisites, update trust."""
+    if is_emergency_stop_active():
+        scout_agent_id = ((state.get("scout_data") or {}).get("agent") or {}).get("agent_id")
+        worker_agent_id = ((state.get("auditor_result") or {}).get("analyst_agent") or {}).get("agent_id")
+        return _emergency_halt_response(
+            state, "auditor_node", requester_id=scout_agent_id, worker_id=worker_agent_id
+        )
+
     task_id = state["task_id"]
     min_trust = int(state.get("min_trust", DEFAULT_MIN_TRUST))
     scout_data = state.get("scout_data", {})

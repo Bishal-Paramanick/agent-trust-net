@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any
+import re
+from typing import Any, Literal
 
 from fastapi import FastAPI, HTTPException, Query
+from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
 from data.edtech_catalog import get_student_profile, list_student_profiles
@@ -31,13 +33,26 @@ from workflow import (
     DEFAULT_MIN_TRUST,
     _sanitize_agent_row,
     discover_agent,
+    get_emergency_stop_state,
     run_edtech_workflow,
+    set_emergency_stop,
 )
 
 app = FastAPI(
     title="agent-trust-net",
     description="Autonomous agent discovery, JWT handoff verification, and LangGraph task teamwork.",
     version="1.0.0",
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+    ],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
 )
 
 
@@ -52,6 +67,16 @@ class ReviewRequest(BaseModel):
     target_agent_id: str = Field(..., min_length=1)
     rating: int = Field(..., ge=1, le=5)
     comment: str = Field(default="")
+
+
+class AgentStatusRequest(BaseModel):
+    status: Literal["ACTIVE", "PAUSED", "BANNED"]
+    reason: str = Field(default="")
+
+
+class EmergencyStopRequest(BaseModel):
+    active: bool
+    reason: str = Field(default="")
 
 
 def _serialize_row(row: dict[str, Any]) -> dict[str, Any]:
@@ -115,9 +140,242 @@ def get_students() -> list[dict[str, Any]]:
     return list_student_profiles()
 
 
+@app.post("/agents/{agent_id}/status")
+def update_agent_status(agent_id: str, payload: AgentStatusRequest) -> dict[str, Any]:
+    """Per-agent kill switch: set status to ACTIVE, PAUSED, or BANNED and audit it."""
+    severity_map = {
+        "ACTIVE": "INFO",
+        "PAUSED": "WARNING",
+        "BANNED": "CRITICAL",
+    }
+    conn = get_db_connection()
+    cursor = conn.cursor(dictionary=True)
+    try:
+        cursor.execute(
+            "SELECT agent_id, status FROM agents WHERE agent_id = %s FOR UPDATE",
+            (agent_id,),
+        )
+        existing = cursor.fetchone()
+        if not existing:
+            raise HTTPException(status_code=404, detail=f"Agent '{agent_id}' not found.")
+
+        previous_status = existing["status"]
+        cursor.execute(
+            "UPDATE agents SET status = %s WHERE agent_id = %s",
+            (payload.status, agent_id),
+        )
+        note = payload.reason.strip()
+        audit_reason = f"Admin changed '{agent_id}' status from {previous_status} to {payload.status}."
+        if note:
+            audit_reason += f" Reason: {note}"
+
+        cursor.execute(
+            """
+            INSERT INTO audit_logs (agent_id, action, reason, trust_delta, severity)
+            VALUES (%s, %s, %s, %s, %s)
+            """,
+            (agent_id, "ADMIN_STATUS_CHANGE", audit_reason, 0, severity_map[payload.status]),
+        )
+        conn.commit()
+
+        cursor.execute(
+            """
+            SELECT agent_id, name, owner, capabilities, permissions,
+                   trust_score, status, is_attacker, created_at
+            FROM agents
+            WHERE agent_id = %s
+            LIMIT 1
+            """,
+            (agent_id,),
+        )
+        return _sanitize_agent_row(cursor.fetchone())
+    except HTTPException:
+        conn.rollback()
+        raise
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        cursor.close()
+        conn.close()
+
+
+@app.get("/system/status")
+def get_system_status() -> dict[str, Any]:
+    """Return global Emergency Stop state."""
+    return {
+        "emergency_stop": get_emergency_stop_state(),
+    }
+
+
+@app.post("/system/emergency-stop")
+def toggle_emergency_stop(payload: EmergencyStopRequest) -> dict[str, Any]:
+    """Engage or clear the global Emergency Stop flag immediately."""
+    state = set_emergency_stop(active=payload.active, reason=payload.reason, log=True)
+    return {
+        "emergency_stop": state,
+    }
+
+
+@app.get("/graph/trust")
+def get_trust_graph() -> dict[str, Any]:
+    """Return nodes and directed edges for trust/collusion graph visualization."""
+    conn = get_db_connection()
+    cursor = conn.cursor(dictionary=True)
+    try:
+        cursor.execute(
+            """
+            SELECT agent_id, name, trust_score, status, is_attacker
+            FROM agents
+            ORDER BY trust_score DESC
+            """
+        )
+        nodes = [
+            {
+                "id": row["agent_id"],
+                "name": row["name"],
+                "trust_score": int(row["trust_score"]),
+                "status": row["status"],
+                "is_attacker": bool(row["is_attacker"]),
+            }
+            for row in cursor.fetchall()
+        ]
+        node_ids = {n["id"] for n in nodes}
+
+        # Pull audit_logs flags for Sybil pairs and impersonation attempts.
+        cursor.execute(
+            """
+            SELECT log_id, agent_id, action, reason, severity, created_at
+            FROM audit_logs
+            WHERE action IN ('SYBIL_CLUSTER_FLAGGED', 'IMPERSONATION_ATTEMPT')
+            ORDER BY log_id DESC
+            """
+        )
+        flagged_logs = cursor.fetchall()
+        sybil_pairs: set[frozenset[str]] = set()
+        impersonation_edges: list[dict[str, Any]] = []
+        seen_imp_pairs: set[tuple[str, str]] = set()
+
+        for log in flagged_logs:
+            reason = log.get("reason") or ""
+            if log["action"] == "SYBIL_CLUSTER_FLAGGED":
+                match = re.search(r"between '([^']+)' and '([^']+)'", reason)
+                if match:
+                    sybil_pairs.add(frozenset((match.group(1), match.group(2))))
+            elif log["action"] == "IMPERSONATION_ATTEMPT":
+                source_id = log.get("agent_id")
+                match = re.search(r"expected(?:\s+issuer)?[= ]+'([^']+)'", reason)
+                target_id = match.group(1) if match else None
+                if source_id in node_ids and target_id in node_ids and source_id != target_id:
+                    pair_key = (source_id, target_id)
+                    if pair_key not in seen_imp_pairs:
+                        seen_imp_pairs.add(pair_key)
+                        impersonation_edges.append(
+                            {
+                                "id": f"imp_{log['log_id']}",
+                                "source": source_id,
+                                "target": target_id,
+                                "type": "impersonation",
+                                "status": "BLOCKED",
+                                "verified": False,
+                                "suspicious": True,
+                                "flagged": True,
+                                "label": f"IMPERSONATION BLOCKED ({source_id} -> {target_id})",
+                            }
+                        )
+
+        cursor.execute(
+            """
+            SELECT task_id, requester_id, worker_id, status, signature_verified, created_at
+            FROM tasks
+            WHERE requester_id IS NOT NULL AND worker_id IS NOT NULL
+            ORDER BY created_at DESC
+            LIMIT 100
+            """
+        )
+        edges: list[dict[str, Any]] = []
+        for row in cursor.fetchall():
+            if row["requester_id"] not in node_ids or row["worker_id"] not in node_ids:
+                continue
+            verified = bool(row["signature_verified"])
+            flagged = (row["status"] == "REJECTED") or (not verified)
+            edges.append(
+                {
+                    "id": f"task_{row['task_id']}",
+                    "task_id": row["task_id"],
+                    "source": row["requester_id"],
+                    "target": row["worker_id"],
+                    "type": "task",
+                    "status": row["status"],
+                    "verified": verified,
+                    "suspicious": flagged,
+                    "flagged": flagged,
+                    "label": f"Task {row['status']} ({'JWT OK' if verified else 'JWT FAIL'})",
+                }
+            )
+
+        cursor.execute(
+            """
+            SELECT review_id, task_id, reviewer_id, target_agent_id, rating, accepted, created_at
+            FROM reviews
+            ORDER BY review_id DESC
+            LIMIT 150
+            """
+        )
+        for row in cursor.fetchall():
+            if row["reviewer_id"] not in node_ids or row["target_agent_id"] not in node_ids:
+                continue
+            accepted = bool(row["accepted"])
+            in_sybil_pair = frozenset((row["reviewer_id"], row["target_agent_id"])) in sybil_pairs
+            flagged = (not accepted) or in_sybil_pair
+            status_text = "ACCEPTED" if accepted else "BLOCKED"
+            if in_sybil_pair:
+                status_text = "SYBIL FLAGGED"
+            edges.append(
+                {
+                    "id": f"rev_{row['review_id']}",
+                    "review_id": row["review_id"],
+                    "task_id": row["task_id"],
+                    "source": row["reviewer_id"],
+                    "target": row["target_agent_id"],
+                    "type": "review",
+                    "rating": int(row["rating"]) if row["rating"] is not None else None,
+                    "accepted": accepted,
+                    "suspicious": flagged,
+                    "flagged": flagged,
+                    "label": f"Review {row['rating']}/5 ({status_text})",
+                }
+            )
+
+        edges.extend(impersonation_edges)
+
+        return {
+            "nodes": nodes,
+            "edges": edges,
+            "stats": {
+                "total_nodes": len(nodes),
+                "total_edges": len(edges),
+                "flagged_edges": sum(1 for e in edges if e["flagged"]),
+            },
+        }
+    finally:
+        cursor.close()
+        conn.close()
+
+
 @app.post("/tasks/run")
 def run_task(payload: TaskRunRequest) -> dict[str, Any]:
     """Execute the Scout -> Analyst -> Auditor LangGraph workflow for a student."""
+    stop_state = get_emergency_stop_state()
+    if stop_state["active"]:
+        raise HTTPException(
+            status_code=423,
+            detail=(
+                "Global Emergency Stop is active. Task execution is locked. "
+                f"Reason: {stop_state.get('reason') or 'Engaged by operator.'}"
+            ),
+        )
+
     if get_student_profile(payload.student_id) is None:
         raise HTTPException(
             status_code=404,
