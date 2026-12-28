@@ -62,7 +62,7 @@ Rather than delegating critical decisions to opaque LLM prompts, AGENT-TRUST-NET
 - **4-Guard Receipt-Backed Review Engine + Daily Rate Limits** — Blocks `PROBATION` reviewers (`403 Forbidden`), enforces `MAX_REVIEWS_PER_DAY = 2`, checks task receipt collaboration, blocks duplicate reviews, flags reciprocal Sybil clusters (`-15` to both agents) and velocity bursts, and scales accepted ratings linearly by `reviewer_trust / 100.0`.
 - **3 One-Click Live Attack Simulators + Exportable JSON Reports** — Routes `impersonation`, `fake_reviews`, and `poisoned_output` attacks through the **real** verification paths with auto-banning at `trust_score <= 0`, structured JSON reports (`GET /reports/latest-attacks`), and one-click `POST /simulate/reset`.
 - **Thread-Safe Global Emergency Stop** — A `threading.Lock`-guarded `EMERGENCY_STOP` flag immediately halts `scout_node`, `analyst_node`, and `auditor_node` mid-flight and locks `POST /tasks/run` with `HTTP 423 Locked`.
-- **Interactive SVG Trust Graph & Time-Series Chart** — Dependency-free **Collusion Radar** (draggable status-colored nodes, pulsing red Sybil rings and dashed collusion edges) paired with a responsive **Trust Score History** multi-line chart showing the dashed amber `30` probation line and delta annotations.
+- **Interactive SVG Trust Graph, Time-Series Chart & Local Timezone Formatting** — Dependency-free **Collusion Radar** (draggable status-colored nodes, pulsing red Sybil rings and dashed collusion edges), responsive **Trust Score History** multi-line chart with the dashed amber `30` probation line and delta annotations, and UTC-to-local timestamp formatting (`frontend/src/utils/time.js` + backend `Z`-suffixed ISO serialization).
 
 ## Table of Contents
 1. [Executive Abstract & Platform Highlights](#1-executive-abstract--platform-highlights)
@@ -108,9 +108,9 @@ Rather than delegating critical decisions to opaque LLM prompts, AGENT-TRUST-NET
 | **LangGraph Orchestration** | Compiles a strict `Scout -> Analyst -> Auditor` `StateGraph` with dynamic SQL discovery and runner-up explanations (`discover_agent_with_reason`), JWT verification, actual-signer impersonation attribution, conditional short-circuiting, and thread-safe `EMERGENCY_STOP` checks inside every node. | `workflow.py` (`WorkflowState`, `scout_node`, `analyst_node`, `auditor_node`, `build_workflow_graph`, `run_edtech_workflow`, `EMERGENCY_STOP`) |
 | **Trust Engine, Probation & Anti-Cheat** | Standardizes trust deltas, performs atomic `FOR UPDATE` trust clamping (`0–100`), writes `trust_history` snapshots, triggers `AUTO_QUARANTINE` (`PROBATION` below `30`), enforces `MAX_REVIEWS_PER_DAY = 2`, blocks `PROBATION` reviewers (`403`), runs the 4-guard review pipeline, and computes `decay_status` (`"Stable"` / `"At Risk"`). | `trust_engine.py` (`adjust_trust`, `submit_review`, `record_trust_snapshot`, `enrich_agents_with_metrics`) |
 | **Attack Simulator & Reports** | Runs `impersonation`, `fake_reviews`, and `poisoned_output` simulations through real verification paths, builds standardized `report` JSON objects (`bad_work` for poisoned output), logs cluster summaries, handles idempotent `AUTO_BANNED` at `trust_score <= 0`, and resets all tables + Emergency Stop cleanly. | `simulator.py` (`simulate_impersonation_attack`, `simulate_fake_reviews_attack`, `simulate_poisoned_output_attack`, `reset_simulation_state`) |
-| **FastAPI REST & Graph Gateway** | Exposes all 22 REST endpoints with Pydantic validation, startup migration (`startup_migrate`), secret stripping (`_sanitize_agent_row`), env-driven `CORS_ORIGINS`, `HTTP 423` Emergency Stop gating, `GET /reports/latest-attacks`, `GET /agents/trust-history`, and Collusion Radar edge flagging (`flagged_sybil`, `flagged_collusion`). | `main.py` (`app`, `CORSMiddleware`, `/agents/*`, `/tasks/*`, `/reviews`, `/graph/trust`, `/reports/*`, `/system/*`, `/simulate/*`) |
-| **Frontend API Client** | Thin Fetch client reading `import.meta.env.VITE_API_URL \|\| 'http://127.0.0.1:8000'`, parsing JSON, and preserving HTTP status codes for plain-English UI error handling. | `frontend/src/api.js` (`api`) |
-| **Control Room Console** | Dark-mode React 19 dashboard with Top Control Bar, persistent `● Running` indicator until Reset/Emergency Stop, Attack Report Copy/Download JSON strip, Agent Kill Switch cards (`PROBATION` warning, **Approve / Restore**, `Reviews today: X/2`, `Decay` chip), tabbed analytics panel, and 3-second polling Live Audit Trail. | `frontend/src/App.jsx`<br>`frontend/src/index.css`<br>`frontend/src/main.jsx` |
+| **FastAPI REST & Graph Gateway** | Exposes all 22 REST endpoints with Pydantic validation, startup migration (`startup_migrate`), secret stripping (`_sanitize_agent_row`), UTC `Z`-suffixed ISO timestamp serialization (`_to_utc_iso`), env-driven `CORS_ORIGINS`, `HTTP 423` Emergency Stop gating, `GET /reports/latest-attacks`, `GET /agents/trust-history`, and Collusion Radar edge flagging (`flagged_sybil`, `flagged_collusion`). | `main.py` (`app`, `CORSMiddleware`, `/agents/*`, `/tasks/*`, `/reviews`, `/graph/trust`, `/reports/*`, `/system/*`, `/simulate/*`) |
+| **Frontend API Client & Time Utilities** | Thin Fetch client reading `import.meta.env.VITE_API_URL \|\| 'http://127.0.0.1:8000'` with status-aware error handling, plus timezone-safe formatter (`formatLocalTime`) converting naive/UTC PostgreSQL timestamps to the browser's local timezone (e.g., IST). | `frontend/src/api.js` (`api`)<br>`frontend/src/utils/time.js` (`formatLocalTime`) |
+| **Control Room Console** | Dark-mode React 19 dashboard with Top Control Bar (`Simulate Attack:` grouping, persistent `● Running` indicator, Copy/Download JSON Attack Report), 4-metric KPI Summary Strip, Agent Kill Switch cards (3px status left borders, `BANNED` dimming, `PROBATION` warning, **Approve / Restore**, `Reviews today: X/2`, `Decay` chip), tabbed analytics panel, and filterable 3-second polling Live Audit Trail. | `frontend/src/App.jsx`<br>`frontend/src/index.css`<br>`frontend/src/main.jsx` |
 | **Interactive Graph & Time-Series Charts** | Dependency-free circular SVG **Trust Graph & Collusion Radar** (drag nodes, pulsing red Sybil rings & dashed collusion edges, tooltips) and responsive SVG **Trust Score History** multi-line chart (legend toggles, dashed amber `30` probation threshold, delta annotations). | `frontend/src/components/TrustGraph.jsx`<br>`frontend/src/components/TrustHistoryChart.jsx` |
 
 ---
@@ -133,6 +133,7 @@ Rather than delegating critical decisions to opaque LLM prompts, AGENT-TRUST-NET
 |  Startup Migration (ensure_schema_extensions -> PROBATION + trust_history)        |
 |  Emergency Stop Gate (HTTP 423 Locked on POST /tasks/run when active)             |
 |  Secret Sanitizer (_sanitize_agent_row strips public_key_or_secret on every read) |
+|  UTC Timestamp Serializer (_to_utc_iso emits explicit trailing 'Z' ISO strings)  |
 +-------------+---------------------------+---------------------------+-------------+
               |                           |                           |
               v                           v                           v
@@ -188,23 +189,31 @@ The dark-mode React 19 Control Room (`frontend/`) uses plain-English banners and
 ### 1. Top Control Bar & Attack Report Strip (`frontend/src/App.jsx` -> `<header className="topbar">`)
 - Displays **Agent Trust Net — Control Room** with a pulsing emerald **Live Network** pill once tasks start.
 - **Run Task** button — executes a verified `stu_1` roadmap run and flips persistently to **`● Running`** (pulsing green dot, respecting `prefers-reduced-motion`) until **Reset Demo** or **Global Emergency Stop** is clicked.
-- **3 One-Click Attack Buttons** — **Impersonation**, **Fake Reviews**, and **Poisoned Output**, each running through live backend defenses.
+- **Grouped `Simulate Attack:` Buttons** — **Impersonation**, **Fake Reviews**, and **Poisoned Output** visually grouped in a pill container and routed through live backend defenses.
 - **Reset Demo** button — displays `Resetting…` → `Demo reset ✓`, restores all 5 seeded agents, clears logs/tasks/reviews/collusion flags/session reports, resets `trust_history` baselines, clears Emergency Stop, and resets `● Running` back to `Run Task`.
 - **Global Emergency Stop** toggle (`aria-pressed`) — pulses bright red (**Stop Active — Clear**) and renders a `role="alert"` banner with a crisp **Resume Network** action.
 - **Attack Report Strip** — compact **Copy Report JSON** (`Copied!` confirmation) and **Download Report** (`agent-trust-net-attack-report.json`) controls backed by session attack history or `GET /reports/latest-attacks`.
 
-### 2. Agent Registry & Kill Switch Grid (`frontend/src/App.jsx` -> `.agents-grid`)
+### 2. KPI Summary Strip (`frontend/src/App.jsx` -> `.kpi-strip`)
+- Responsive 4-metric strip (4 columns desktop, 2 columns mobile) with color-accented left borders directly below the Top Control Bar:
+  - **Active Agents** (emerald) — live count of `ACTIVE` agents.
+  - **Banned / Flagged** (red) — count of `BANNED`, `PROBATION`, or `is_attacker` agents.
+  - **Attacks Blocked** (amber) — blocked attack count derived from current audit logs/session.
+  - **Avg Trusted Score** (blue) — mean `trust_score` across healthy non-attacker, non-banned agents.
+
+### 3. Agent Registry & Kill Switch Grid (`frontend/src/App.jsx` -> `.agents-grid`)
 - Displays each agent's `name`, `agent_id`, status badge (`ACTIVE` emerald, `PROBATION` amber, `PAUSED` gray, `BANNED` red), `ATTACKER` tag, accessible `role="progressbar"` trust bar (`0–100`), capability pills, live **`Reviews today: X/2`** rate-limit pill, and **`Decay: Stable` / `Decay: At Risk`** indicator.
+- Uses **3px colored left-border accents** (emerald `ACTIVE`, amber `PAUSED` / `PROBATION`, red `BANNED` / `is_attacker`) and subtle dimming (`opacity: 0.88`) on `BANNED` cards for instant health scanning.
 - `PROBATION` cards show an amber notice (`Auto-quarantined: score < 30 · Reviews blocked`) and replace standard controls with **Approve / Restore** (`POST /agents/{agent_id}/approve`) and **Ban**.
 - Other cards provide **Pause**, **Resume**, and **Ban** toggles (`POST /agents/{agent_id}/status`).
 
-### 3. Live Chronological Audit Trail (`frontend/src/App.jsx` -> `.audit-list`)
-- Auto-updates every **3 seconds** (plus manual **Refresh**).
-- Renders severity badges (`INFO` green / `WARNING` amber / `CRITICAL` red), action identifier, auto-detected `PROBATION`/`BANNED` status badges, `agent_id`, pill-highlighted `trust_delta` (`+5`, `-25`, `-40`), timestamp, and plain-English `"why"` reasoning with concrete runner-ups and score transitions.
+### 4. Live Chronological Audit Trail (`frontend/src/App.jsx` -> `.audit-list`)
+- Auto-updates every **3 seconds** (plus manual **Refresh**) with compact severity filter pills (**All**, **Critical**, **Warning**, **Info**) and a live `Showing X of Y events` indicator.
+- Features **3px colored left borders** and badges by severity (`INFO` green / `WARNING` amber / `CRITICAL` red), action identifier, auto-detected `PROBATION`/`BANNED` status badges, `agent_id`, pill-highlighted `trust_delta` (`+5`, `-25`, `-40`), browser-local timestamps via `formatLocalTime` (converting UTC to local time, e.g., IST), and plain-English `"why"` reasoning with concrete runner-ups and score transitions.
 
-### 4. Tabbed Analytics Panel: Collusion Radar & Trust Score History
+### 5. Interactive Trust Graph, Collusion Radar & Trust History Chart
 - **Interactive Trust Graph & Collusion Radar (`frontend/src/components/TrustGraph.jsx`)** — dependency-free circular **SVG** (`640x360`) with draggable nodes (**Reset Layout** button), status-colored nodes (green `ACTIVE`, amber `PROBATION`, gray `PAUSED`, red `BANNED`/`flagged_sybil`), curved directional arrows, pulsing red rings on Sybil nodes, thick dashed pulsing red collusion edges, a **Collusion Radar Active** alert banner, and hover tooltips displaying exact block reasons (e.g., `"No verified task receipt / velocity burst"`).
-- **Trust Score History (`frontend/src/components/TrustHistoryChart.jsx`)** — lightweight responsive **SVG** multi-line chart plotting every agent's `trust_history` snapshots over time, with clickable legend chips to isolate agents, a dashed amber **Probation threshold (30)** line, delta annotations (`+5`, `-10`, `-25`, `-40`), and point hover tooltips.
+- **Trust Score History (`frontend/src/components/TrustHistoryChart.jsx`)** — lightweight responsive **SVG** multi-line chart plotting every agent's `trust_history` snapshots over time, with clickable legend chips to isolate agents, a dashed amber **Probation threshold (30)** line, delta annotations (`+5`, `-10`, `-25`, `-40`), and local-time hover tooltips via `formatLocalTime`.
 
 ---
 
@@ -376,6 +385,7 @@ Additional parameters: `PROBATION_THRESHOLD = 30`, `REVIEW_WINDOW_MINUTES = 10`,
 - **Secret Stripping:** `_sanitize_agent_row()` removes `public_key_or_secret` from every API response.
 - **Row-Level Transaction Locking:** `adjust_trust()`, `_maybe_auto_ban()`, `approve_agent()`, and `update_agent_status()` use PostgreSQL `FOR UPDATE` row locks under `conn.autocommit = False` with explicit `rollback()` on failures.
 - **Thread-Safe Emergency Stop:** `EMERGENCY_STOP` is synchronized with `threading.Lock` so concurrent FastAPI worker threads observe instant halts.
+- **UTC `Z`-Suffixed ISO Serialization:** `main.py` (`_to_utc_iso`) and `workflow.py` (`_sanitize_agent_row`) serialize naive PostgreSQL timestamps explicitly with a trailing `Z` so clients never misinterpret UTC as local time.
 - **Transport, CORS & Repo Hygiene:** Remote PostgreSQL connections enforce `sslmode=require`; `CORSMiddleware` reads comma-separated origins from `CORS_ORIGINS`; `.env` and `venv/` are excluded via `.gitignore`.
 
 ### Access Control & Protection Matrix
@@ -429,7 +439,9 @@ agent-trust-net/
         ├── main.jsx                    # React root mount
         ├── index.css                   # Dark-mode tokens, responsive grid, pulse rings & delta pills
         ├── api.js                      # Fetch API client configured via VITE_API_URL
-        ├── App.jsx                     # Control Bar, persistent Running state, Kill Switches & Audit Trail
+        ├── App.jsx                     # Control Bar, KPI Strip, Kill Switches & Filterable Audit Trail
+        ├── utils/
+        │   └── time.js                 # formatLocalTime() UTC-to-local timezone formatter
         └── components/
             ├── TrustGraph.jsx          # Interactive draggable SVG Trust Graph & Collusion Radar
             └── TrustHistoryChart.jsx   # Responsive SVG multi-line Trust Score History chart

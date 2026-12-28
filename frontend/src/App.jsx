@@ -4,6 +4,8 @@ import TrustGraph from './components/TrustGraph.jsx';
 import TrustHistoryChart from './components/TrustHistoryChart.jsx';
 import { formatLocalTime } from './utils/time.js';
 
+const DEMO_VIDEO_URL = "https://drive.google.com/YOUR_DEMO_VIDEO_LINK_HERE";
+
 function getTrustBarColor(agent) {
   if (agent.status === 'BANNED' || agent.trust_score < 20) return '#ef4444';
   if (agent.status === 'PROBATION' || agent.status === 'PAUSED' || agent.trust_score < 60) return '#f59e0b';
@@ -262,9 +264,7 @@ export default function App() {
 
   // Compact KPI metrics derived purely from live dashboard state.
   const activeAgentsCount = agents.filter((a) => a.status === 'ACTIVE').length;
-  const bannedOrFlaggedCount = agents.filter(
-    (a) => a.status === 'BANNED' || a.status === 'PROBATION' || a.is_attacker
-  ).length;
+  const bannedCount = agents.filter((a) => a.status === 'BANNED').length;
   const attackActions = new Set([
     'IMPERSONATION_ATTEMPT',
     'FAKE_REVIEWS_SUMMARY',
@@ -292,22 +292,36 @@ export default function App() {
   return (
     <div className="app-shell">
       <header className="topbar">
-        <div className="topbar-brand">
-          <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
-            <h1>Agent Trust Net — Control Room</h1>
-            {isTaskRunning && !emergencyStop.active && (
-              <span className="live-pill" role="status">
-                <span className="live-dot" aria-hidden="true" />
-                Live Network
-              </span>
-            )}
+        <div className="topbar-row">
+          <div className="topbar-brand">
+            <div className="topbar-title-row">
+              <h1>Agent Trust Net — Control Room</h1>
+              {isTaskRunning && !emergencyStop.active ? (
+                <span className="live-pill" role="status">
+                  <span className="live-dot" aria-hidden="true" />
+                  Live Network
+                </span>
+              ) : (
+                <span className="live-pill offline-pill" role="status">
+                  <span className="live-dot offline-dot" aria-hidden="true" />
+                  Offline Network
+                </span>
+              )}
+              <a
+                href={DEMO_VIDEO_URL}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="btn-demo-video"
+              >
+                <span aria-hidden="true">▶</span> Demo Video
+              </a>
+            </div>
+            <p className="topbar-subtitle">
+              Trusted Discovery · Verified Handoffs · Anti-Cheat Protection · Kill Switch
+            </p>
           </div>
-          <p className="topbar-subtitle">
-            Trusted Discovery · Verified Handoffs · Anti-Cheat Protection · Kill Switch
-          </p>
-        </div>
 
-        <div className="control-group" role="toolbar" aria-label="Control Room actions">
+          <div className="control-group" role="toolbar" aria-label="Control Room actions">
           <button
             type="button"
             className={`btn ${isTaskRunning && !emergencyStop.active ? 'btn-running' : 'btn-primary'}`}
@@ -319,7 +333,7 @@ export default function App() {
             ) : isTaskRunning && !emergencyStop.active ? (
               <>
                 <span className="live-dot" aria-hidden="true" />
-                Running
+                Live
               </>
             ) : (
               'Run Task'
@@ -372,6 +386,7 @@ export default function App() {
           >
             {emergencyStop.active ? 'Stop Active — Clear' : 'Global Emergency Stop'}
           </button>
+          </div>
         </div>
 
         <div className="report-strip">
@@ -405,8 +420,8 @@ export default function App() {
           <strong className="kpi-value">{activeAgentsCount}</strong>
         </div>
         <div className="kpi-card kpi-red">
-          <span className="kpi-label">Banned / Flagged</span>
-          <strong className="kpi-value">{bannedOrFlaggedCount}</strong>
+          <span className="kpi-label">Banned</span>
+          <strong className="kpi-value">{bannedCount}</strong>
         </div>
         <div className="kpi-card kpi-amber">
           <span className="kpi-label">Attacks Blocked</span>

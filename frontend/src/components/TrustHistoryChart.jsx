@@ -180,10 +180,12 @@ export default function TrustHistoryChart({ history }) {
                       opacity="0.9"
                     />
                   )}
-                  {s.pts.map((pt) => {
+                  {s.pts.map((pt, ptIdx) => {
                     const isNotable = pt.trust_delta !== 0;
                     const isDrop = pt.trust_delta < 0;
+                    const isLatest = ptIdx === s.pts.length - 1;
                     const isHovered = hovered?.id === pt.id;
+                    const radius = isHovered ? 9.5 : isLatest ? 8 : 6;
                     return (
                       <g
                         key={pt.id}
@@ -197,15 +199,21 @@ export default function TrustHistoryChart({ history }) {
                         <circle
                           cx={pt.x}
                           cy={pt.y}
-                          r={isHovered ? 6 : isNotable ? 4.2 : 2.8}
+                          r={12}
+                          fill="transparent"
+                        />
+                        <circle
+                          cx={pt.x}
+                          cy={pt.y}
+                          r={radius}
                           fill={isDrop ? '#ef4444' : pt.color}
-                          stroke="#0b0f17"
-                          strokeWidth="1.5"
+                          stroke="#0f172a"
+                          strokeWidth={2}
                         />
                         {isNotable && (Math.abs(pt.trust_delta) >= 10 || isHovered) && (
                           <text
                             x={pt.x}
-                            y={pt.y + (isDrop ? 14 : -9)}
+                            y={pt.y + (isDrop ? 19 : -13)}
                             textAnchor="middle"
                             fill={isDrop ? '#fca5a5' : '#6ee7b7'}
                             fontSize="9.5"
