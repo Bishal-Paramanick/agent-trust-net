@@ -2,13 +2,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { api } from './api.js';
 import TrustGraph from './components/TrustGraph.jsx';
 import TrustHistoryChart from './components/TrustHistoryChart.jsx';
-
-function formatTimestamp(ts) {
-  if (!ts) return '—';
-  const date = new Date(ts);
-  if (Number.isNaN(date.getTime())) return ts;
-  return date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
-}
+import { formatLocalTime } from './utils/time.js';
 
 function getTrustBarColor(agent) {
   if (agent.status === 'BANNED' || agent.trust_score < 20) return '#ef4444';
@@ -646,7 +640,7 @@ export default function App() {
                       </div>
                       <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
                         <span className={`audit-delta audit-delta-pill ${deltaClass}`}>{deltaText}</span>
-                        <span className="audit-time">{formatTimestamp(entry.created_at)}</span>
+                        <span className="audit-time">{formatLocalTime(entry.created_at)}</span>
                       </div>
                     </div>
                     <p className="audit-reason">{entry.reason}</p>

@@ -1,4 +1,5 @@
 import { useMemo, useState } from 'react';
+import { formatLocalTime } from '../utils/time.js';
 
 const WIDTH = 640;
 const HEIGHT = 290;
@@ -19,13 +20,6 @@ const PALETTE = [
   '#22d3ee', // cyan
   '#f97316', // orange
 ];
-
-function formatTimeShort(ts) {
-  if (!ts) return '—';
-  const d = new Date(ts);
-  if (Number.isNaN(d.getTime())) return ts;
-  return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
-}
 
 export default function TrustHistoryChart({ history }) {
   const [hovered, setHovered] = useState(null);
@@ -245,7 +239,7 @@ export default function TrustHistoryChart({ history }) {
             <>
               <span>
                 <strong>{hovered.agentName}</strong> · Score <strong>{hovered.trust_score_after}</strong> ·{' '}
-                {hovered.event_label} ({formatTimeShort(hovered.created_at)})
+                {hovered.event_label} ({formatLocalTime(hovered.created_at)})
               </span>
               <span className={`badge ${hovered.trust_delta < 0 ? 'badge-critical' : hovered.trust_delta > 0 ? 'badge-info' : 'badge-paused'}`}>
                 {hovered.trust_delta > 0 ? `+${hovered.trust_delta}` : hovered.trust_delta}

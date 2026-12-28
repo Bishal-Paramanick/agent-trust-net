@@ -96,11 +96,18 @@ class EmergencyStopRequest(BaseModel):
     reason: str = Field(default="")
 
 
+def _to_utc_iso(value: Any) -> Any:
+    if isinstance(value, datetime):
+        dt = value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+    return value
+
+
 def _serialize_row(row: dict[str, Any]) -> dict[str, Any]:
     out = dict(row)
     for key, value in out.items():
         if isinstance(value, datetime):
-            out[key] = value.isoformat()
+            out[key] = _to_utc_iso(value)
     return out
 
 
@@ -201,11 +208,7 @@ def get_trust_history(
                 "trust_score_after": int(row["trust_score_after"]),
                 "trust_delta": int(row["trust_delta"]),
                 "event_label": row["event_label"],
-                "created_at": (
-                    row["created_at"].isoformat()
-                    if isinstance(row["created_at"], datetime)
-                    else row["created_at"]
-                ),
+                "created_at": _to_utc_iso(row["created_at"]),
             }
             series_map[aid]["points"].append(point)
             if point["trust_delta"] != 0:
@@ -884,11 +887,7 @@ def get_latest_attack_reports(limit: int = Query(default=20, ge=1, le=100)) -> d
             reports.append(
                 {
                     "attack_type": attack_type,
-                    "timestamp": (
-                        row["created_at"].isoformat()
-                        if isinstance(row["created_at"], datetime)
-                        else row["created_at"]
-                    ),
+                    "timestamp": _to_utc_iso(row["created_at"]),
                     "attacker_id": aid,
                     "attacker_name": meta.get("name") or aid or "Unknown",
                     "what_was_tried": what_tried,

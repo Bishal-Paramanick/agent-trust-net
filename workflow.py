@@ -168,7 +168,14 @@ def _sanitize_agent_row(row: dict[str, Any]) -> dict[str, Any]:
         "trust_score": int(row["trust_score"]),
         "status": row["status"],
         "is_attacker": bool(row["is_attacker"]),
-        "created_at": created_at.isoformat() if isinstance(created_at, datetime) else created_at,
+        "created_at": (
+            (created_at if created_at.tzinfo is not None else created_at.replace(tzinfo=timezone.utc))
+            .astimezone(timezone.utc)
+            .isoformat()
+            .replace("+00:00", "Z")
+            if isinstance(created_at, datetime)
+            else created_at
+        ),
     }
 
 
