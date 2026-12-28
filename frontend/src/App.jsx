@@ -27,6 +27,7 @@ export default function App() {
   const [graph, setGraph] = useState({ nodes: [], edges: [], stats: { total_nodes: 0, total_edges: 0, flagged_edges: 0, sybil_nodes: 0 } });
   const [history, setHistory] = useState({ probation_threshold: 30, series: [], events: [] });
   const [activeVisualTab, setActiveVisualTab] = useState('graph');
+  const [auditFilter, setAuditFilter] = useState('ALL');
   const [emergencyStop, setEmergencyStop] = useState({ active: false, reason: null, updated_at: null });
   const [isTaskRunning, setIsTaskRunning] = useState(false);
   const [resetConfirmed, setResetConfirmed] = useState(false);
@@ -259,6 +260,35 @@ export default function App() {
 
   const isBusy = busyAction !== null;
 
+  // Compact KPI metrics derived purely from live dashboard state.
+  const activeAgentsCount = agents.filter((a) => a.status === 'ACTIVE').length;
+  const bannedOrFlaggedCount = agents.filter(
+    (a) => a.status === 'BANNED' || a.status === 'PROBATION' || a.is_attacker
+  ).length;
+  const attackActions = new Set([
+    'IMPERSONATION_ATTEMPT',
+    'FAKE_REVIEWS_SUMMARY',
+    'FAKE_REVIEW_BLOCKED',
+    'SYBIL_CLUSTER_FLAGGED',
+    'FAILED_AUDIT',
+    'PROBATION_REVIEW_BLOCKED',
+  ]);
+  const blockedFromLogs = logs.filter((l) => attackActions.has(l.action)).length;
+  const attacksBlockedCount = Math.max(blockedFromLogs, attackReports.length);
+  const trustedAgents = agents.filter((a) => !a.is_attacker && a.status !== 'BANNED');
+  const avgTrustedScore =
+    trustedAgents.length > 0
+      ? Math.round(
+          trustedAgents.reduce((sum, a) => sum + Number(a.trust_score || 0), 0) /
+            trustedAgents.length
+        )
+      : 0;
+
+  const filteredLogs =
+    auditFilter === 'ALL'
+      ? logs
+      : logs.filter((entry) => (entry.severity || 'INFO').toUpperCase() === auditFilter);
+
   return (
     <div className="app-shell">
       <header className="topbar">
@@ -296,30 +326,33 @@ export default function App() {
             )}
           </button>
 
-          <button
-            type="button"
-            className="btn btn-attack"
-            disabled={isBusy}
-            onClick={() => handleAttack('impersonation', 'Impersonation')}
-          >
-            Impersonation
-          </button>
-          <button
-            type="button"
-            className="btn btn-attack"
-            disabled={isBusy}
-            onClick={() => handleAttack('fake_reviews', 'Fake Reviews')}
-          >
-            Fake Reviews
-          </button>
-          <button
-            type="button"
-            className="btn btn-attack"
-            disabled={isBusy}
-            onClick={() => handleAttack('poisoned_output', 'Poisoned Output')}
-          >
-            Poisoned Output
-          </button>
+          <div className="attack-group" role="group" aria-label="Simulate Attack">
+            <span className="attack-group-label">Simulate Attack:</span>
+            <button
+              type="button"
+              className="btn btn-attack"
+              disabled={isBusy}
+              onClick={() => handleAttack('impersonation', 'Impersonation')}
+            >
+              Impersonation
+            </button>
+            <button
+              type="button"
+              className="btn btn-attack"
+              disabled={isBusy}
+              onClick={() => handleAttack('fake_reviews', 'Fake Reviews')}
+            >
+              Fake Reviews
+            </button>
+            <button
+              type="button"
+              className="btn btn-attack"
+              disabled={isBusy}
+              onClick={() => handleAttack('poisoned_output', 'Poisoned Output')}
+            >
+              Poisoned Output
+            </button>
+          </div>
 
           <button
             type="button"
@@ -365,6 +398,25 @@ export default function App() {
           </div>
         </div>
       </header>
+
+      <section className="kpi-strip" aria-label="Network summary metrics">
+        <div className="kpi-card kpi-emerald">
+          <span className="kpi-label">Active Agents</span>
+          <strong className="kpi-value">{activeAgentsCount}</strong>
+        </div>
+        <div className="kpi-card kpi-red">
+          <span className="kpi-label">Banned / Flagged</span>
+          <strong className="kpi-value">{bannedOrFlaggedCount}</strong>
+        </div>
+        <div className="kpi-card kpi-amber">
+          <span className="kpi-label">Attacks Blocked</span>
+          <strong className="kpi-value">{attacksBlockedCount}</strong>
+        </div>
+        <div className="kpi-card kpi-blue">
+          <span className="kpi-label">Avg Trusted Score</span>
+          <strong className="kpi-value">{avgTrustedScore}</strong>
+        </div>
+      </section>
 
       {emergencyStop.active && (
         <div className="banner banner-danger" role="alert">
@@ -431,7 +483,9 @@ export default function App() {
                   return (
                     <article
                       key={agent.agent_id}
-                      className={`agent-card status-${agent.status.toLowerCase()}`}
+                      className={`agent-card status-${agent.status.toLowerCase()}${
+                        agent.is_attacker ? ' is-attacker' : ''
+                      }`}
                     >
                       <div className="agent-card-top">
                         <div>
@@ -601,8 +655,27 @@ export default function App() {
         <section className="panel" aria-labelledby="audit-heading">
           <div className="panel-header">
             <h2 id="audit-heading">Live Audit Trail</h2>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-              <span className="panel-meta">Auto-updates every 3s · {logs.length} events</span>
+            <div className="audit-controls">
+              <div className="filter-pills" role="group" aria-label="Filter audit trail by severity">
+                {[
+                  { key: 'ALL', label: 'All' },
+                  { key: 'CRITICAL', label: 'Critical' },
+                  { key: 'WARNING', label: 'Warning' },
+                  { key: 'INFO', label: 'Info' },
+                ].map((opt) => (
+                  <button
+                    key={opt.key}
+                    type="button"
+                    aria-pressed={auditFilter === opt.key}
+                    className={`filter-pill filter-pill-${opt.key.toLowerCase()} ${
+                      auditFilter === opt.key ? 'active' : ''
+                    }`}
+                    onClick={() => setAuditFilter(opt.key)}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
               <button
                 type="button"
                 className="btn-xs"
@@ -614,13 +687,23 @@ export default function App() {
             </div>
           </div>
 
-          {logs.length === 0 ? (
+          <span className="panel-meta" style={{ marginTop: '-6px' }}>
+            Auto-updates every 3s · Showing {filteredLogs.length} of {logs.length} events
+          </span>
+
+          {filteredLogs.length === 0 ? (
             <p className="empty-state">
-              No activity yet. Click <strong>Run Task</strong> or try an attack simulation to watch live events.
+              {logs.length === 0 ? (
+                <>
+                  No activity yet. Click <strong>Run Task</strong> or try an attack simulation to watch live events.
+                </>
+              ) : (
+                <>No {auditFilter.toLowerCase()} events match the current filter.</>
+              )}
             </p>
           ) : (
             <div className="audit-list" role="log" aria-label="Chronological audit trail">
-              {logs.map((entry) => {
+              {filteredLogs.map((entry) => {
                 const sevLower = (entry.severity || 'INFO').toLowerCase();
                 const delta = Number(entry.trust_delta || 0);
                 const deltaText = delta > 0 ? `+${delta}` : `${delta}`;
