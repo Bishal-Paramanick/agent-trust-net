@@ -4,7 +4,7 @@ import TrustGraph from './components/TrustGraph.jsx';
 import TrustHistoryChart from './components/TrustHistoryChart.jsx';
 import { formatLocalTime } from './utils/time.js';
 
-const DEMO_VIDEO_URL = "https://drive.google.com/YOUR_DEMO_VIDEO_LINK_HERE";
+const DEMO_VIDEO_URL = "https://drive.google.com/file/d/1Boit1OqBsDj0-BAkASmmZaER3vtM1R9h/view?usp=sharing";
 
 function getTrustBarColor(agent) {
   if (agent.status === 'BANNED' || agent.trust_score < 20) return '#ef4444';

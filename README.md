@@ -8,6 +8,8 @@
 [![Vite](https://img.shields.io/badge/Vite-6-646CFF.svg?style=flat-square&logo=vite&logoColor=white)](https://vitejs.dev/)
 [![PyJWT](https://img.shields.io/badge/Auth-JWT-000000.svg?style=flat-square&logo=jsonwebtokens&logoColor=white)](https://pyjwt.readthedocs.io/)
 
+**[Live Control Room](https://agent-trust-net.vercel.app)** · **[Live API](https://agent-trust-net-api.onrender.com)** · **[Demo Video](https://drive.google.com/file/d/1Boit1OqBsDj0-BAkASmmZaER3vtM1R9h/view?usp=sharing)**
+
 ---
 
 ## 1. Executive Abstract & Platform Highlights
@@ -110,8 +112,8 @@ Rather than delegating critical decisions to opaque LLM prompts, AGENT-TRUST-NET
 | **Attack Simulator & Reports** | Runs `impersonation`, `fake_reviews`, and `poisoned_output` simulations through real verification paths, builds standardized `report` JSON objects (`bad_work` for poisoned output), logs cluster summaries, handles idempotent `AUTO_BANNED` at `trust_score <= 0`, and resets all tables + Emergency Stop cleanly. | `simulator.py` (`simulate_impersonation_attack`, `simulate_fake_reviews_attack`, `simulate_poisoned_output_attack`, `reset_simulation_state`) |
 | **FastAPI REST & Graph Gateway** | Exposes all 22 REST endpoints with Pydantic validation, startup migration (`startup_migrate`), secret stripping (`_sanitize_agent_row`), UTC `Z`-suffixed ISO timestamp serialization (`_to_utc_iso`), env-driven `CORS_ORIGINS`, `HTTP 423` Emergency Stop gating, `GET /reports/latest-attacks`, `GET /agents/trust-history`, and Collusion Radar edge flagging (`flagged_sybil`, `flagged_collusion`). | `main.py` (`app`, `CORSMiddleware`, `/agents/*`, `/tasks/*`, `/reviews`, `/graph/trust`, `/reports/*`, `/system/*`, `/simulate/*`) |
 | **Frontend API Client & Time Utilities** | Thin Fetch client reading `import.meta.env.VITE_API_URL \|\| 'http://127.0.0.1:8000'` with status-aware error handling, plus timezone-safe formatter (`formatLocalTime`) converting naive/UTC PostgreSQL timestamps to the browser's local timezone (e.g., IST). | `frontend/src/api.js` (`api`)<br>`frontend/src/utils/time.js` (`formatLocalTime`) |
-| **Control Room Console** | Dark-mode React 19 dashboard with Top Control Bar (`Simulate Attack:` grouping, persistent `● Running` indicator, Copy/Download JSON Attack Report), 4-metric KPI Summary Strip, Agent Kill Switch cards (3px status left borders, `BANNED` dimming, `PROBATION` warning, **Approve / Restore**, `Reviews today: X/2`, `Decay` chip), tabbed analytics panel, and filterable 3-second polling Live Audit Trail. | `frontend/src/App.jsx`<br>`frontend/src/index.css`<br>`frontend/src/main.jsx` |
-| **Interactive Graph & Time-Series Charts** | Dependency-free circular SVG **Trust Graph & Collusion Radar** (drag nodes, pulsing red Sybil rings & dashed collusion edges, tooltips) and responsive SVG **Trust Score History** multi-line chart (legend toggles, dashed amber `30` probation threshold, delta annotations). | `frontend/src/components/TrustGraph.jsx`<br>`frontend/src/components/TrustHistoryChart.jsx` |
+| **Control Room Console** | Dark-mode React 19 dashboard with single-row desktop Top Control Bar (`● Offline Network` -> `● Live Network` pill, `▶ Demo Video` link, `● Live` button state, `Simulate Attack:` grouping, Copy/Download JSON Attack Report), 4-metric KPI Summary Strip (`Banned` strictly counts `status === 'BANNED'`), Agent Kill Switch cards (3px status left borders, `BANNED` dimming, `PROBATION` warning, **Approve / Restore**, `Reviews today: X/2`, `Decay` chip), tabbed analytics panel, and filterable 3-second polling Live Audit Trail. | `frontend/src/App.jsx`<br>`frontend/src/index.css`<br>`frontend/src/main.jsx` |
+| **Interactive Graph & Time-Series Charts** | Dependency-free circular SVG **Trust Graph & Collusion Radar** (drag nodes, pulsing red Sybil rings & dashed collusion edges, tooltips) and responsive SVG **Trust Score History** multi-line chart (legend toggles, dashed amber `30` probation threshold, enlarged `r=6`/`8`/`9.5` dots with `r=12` hover hit-targets, delta annotations). | `frontend/src/components/TrustGraph.jsx`<br>`frontend/src/components/TrustHistoryChart.jsx` |
 
 ---
 
@@ -123,7 +125,7 @@ Rather than delegating critical decisions to opaque LLM prompts, AGENT-TRUST-NET
 |  Browser  <-->  Vercel Edge (React 19 + Vite 6 SPA)                               |
 |                 - Polls /agents, /system/status, /audit-logs,                     |
 |                   /graph/trust, /agents/trust-history every 3 seconds             |
-|                 - Plain-English copy, persistent Running state, JSON export       |
+|                 - Plain-English copy, ● Offline/Live Network pill, JSON export    |
 +-----------------------------------------+-----------------------------------------+
                                           | HTTPS (VITE_API_URL)
                                           v
@@ -187,17 +189,18 @@ Rather than delegating critical decisions to opaque LLM prompts, AGENT-TRUST-NET
 The dark-mode React 19 Control Room (`frontend/`) uses plain-English banners and labels (no raw API routes, HTTP codes, or internal framework jargon in visible UI text).
 
 ### 1. Top Control Bar & Attack Report Strip (`frontend/src/App.jsx` -> `<header className="topbar">`)
-- Displays **Agent Trust Net — Control Room** with a pulsing emerald **Live Network** pill once tasks start.
-- **Run Task** button — executes a verified `stu_1` roadmap run and flips persistently to **`● Running`** (pulsing green dot, respecting `prefers-reduced-motion`) until **Reset Demo** or **Global Emergency Stop** is clicked.
+- Uses a single-row desktop inline layout (`.topbar-row`, `flex-wrap: nowrap` above `1100px`, wrapping cleanly on narrower screens).
+- Displays **Agent Trust Net — Control Room**, an always-visible status pill that defaults to muted slate **`● Offline Network`** and switches to pulsing green **`● Live Network`** once **Run Task** is clicked, plus a compact **`▶ Demo Video`** button opening the Google Drive walkthrough in a new tab (`target="_blank" rel="noopener noreferrer"`).
+- **Run Task** button — executes a verified `stu_1` roadmap run and switches persistently to **`● Live`** (pulsing green dot, respecting `prefers-reduced-motion`) until **Reset Demo** or **Global Emergency Stop** is clicked.
 - **Grouped `Simulate Attack:` Buttons** — **Impersonation**, **Fake Reviews**, and **Poisoned Output** visually grouped in a pill container and routed through live backend defenses.
-- **Reset Demo** button — displays `Resetting…` → `Demo reset ✓`, restores all 5 seeded agents, clears logs/tasks/reviews/collusion flags/session reports, resets `trust_history` baselines, clears Emergency Stop, and resets `● Running` back to `Run Task`.
+- **Reset Demo** button — displays `Resetting…` → `Demo reset ✓`, restores all 5 seeded agents, clears logs/tasks/reviews/collusion flags/session reports, resets `trust_history` baselines, clears Emergency Stop, and resets **`● Live`** / **`● Live Network`** back to **`Run Task`** / **`● Offline Network`**.
 - **Global Emergency Stop** toggle (`aria-pressed`) — pulses bright red (**Stop Active — Clear**) and renders a `role="alert"` banner with a crisp **Resume Network** action.
 - **Attack Report Strip** — compact **Copy Report JSON** (`Copied!` confirmation) and **Download Report** (`agent-trust-net-attack-report.json`) controls backed by session attack history or `GET /reports/latest-attacks`.
 
 ### 2. KPI Summary Strip (`frontend/src/App.jsx` -> `.kpi-strip`)
 - Responsive 4-metric strip (4 columns desktop, 2 columns mobile) with color-accented left borders directly below the Top Control Bar:
   - **Active Agents** (emerald) — live count of `ACTIVE` agents.
-  - **Banned / Flagged** (red) — count of `BANNED`, `PROBATION`, or `is_attacker` agents.
+  - **Banned** (red) — count strictly of agents where `status === 'BANNED'` (starts at `0` after **Reset Demo**).
   - **Attacks Blocked** (amber) — blocked attack count derived from current audit logs/session.
   - **Avg Trusted Score** (blue) — mean `trust_score` across healthy non-attacker, non-banned agents.
 
@@ -213,7 +216,7 @@ The dark-mode React 19 Control Room (`frontend/`) uses plain-English banners and
 
 ### 5. Interactive Trust Graph, Collusion Radar & Trust History Chart
 - **Interactive Trust Graph & Collusion Radar (`frontend/src/components/TrustGraph.jsx`)** — dependency-free circular **SVG** (`640x360`) with draggable nodes (**Reset Layout** button), status-colored nodes (green `ACTIVE`, amber `PROBATION`, gray `PAUSED`, red `BANNED`/`flagged_sybil`), curved directional arrows, pulsing red rings on Sybil nodes, thick dashed pulsing red collusion edges, a **Collusion Radar Active** alert banner, and hover tooltips displaying exact block reasons (e.g., `"No verified task receipt / velocity burst"`).
-- **Trust Score History (`frontend/src/components/TrustHistoryChart.jsx`)** — lightweight responsive **SVG** multi-line chart plotting every agent's `trust_history` snapshots over time, with clickable legend chips to isolate agents, a dashed amber **Probation threshold (30)** line, delta annotations (`+5`, `-10`, `-25`, `-40`), and local-time hover tooltips via `formatLocalTime`.
+- **Trust Score History (`frontend/src/components/TrustHistoryChart.jsx`)** — lightweight responsive **SVG** multi-line chart plotting every agent's `trust_history` snapshots over time, with clickable legend chips to isolate agents, a dashed amber **Probation threshold (30)** line, enlarged readable data points (`r=6` regular, `r=8` latest endpoint, `r=9.5` hover with `stroke="#0f172a"` `strokeWidth={2}` and transparent `r=12` hit-targets), delta annotations (`+5`, `-10`, `-25`, `-40`), and local-time hover tooltips via `formatLocalTime`.
 
 ---
 
@@ -573,6 +576,7 @@ curl -X POST http://127.0.0.1:8000/simulate/reset
 - **Affiliation:** B.Tech IT, A.K. Choudhury School of Information Technology, University of Calcutta
 - **Email:** [bishalparamanick312@gmail.com](mailto:bishalparamanick312@gmail.com)
 - **GitHub:** [@Bishal-Paramanick](https://github.com/Bishal-Paramanick)
+- **Demo Video Walkthrough:** [https://drive.google.com/file/d/1Boit1OqBsDj0-BAkASmmZaER3vtM1R9h/view?usp=sharing](https://drive.google.com/file/d/1Boit1OqBsDj0-BAkASmmZaER3vtM1R9h/view?usp=sharing)
 - **Live Control Room Demo:** [https://agent-trust-net.vercel.app](https://agent-trust-net.vercel.app)
 - **Live API Service:** [https://agent-trust-net-api.onrender.com](https://agent-trust-net-api.onrender.com)
 
